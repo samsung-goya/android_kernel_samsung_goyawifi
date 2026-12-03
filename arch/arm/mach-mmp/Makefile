@@ -6,6 +6,7 @@ obj-y				+= common.o time.o
 
 ifeq ($(CONFIG_SMP),y)
 obj-$(CONFIG_MACH_MMP3_DT)	+= platsmp.o
+obj-$(CONFIG_MACH_PXA988_DT)	+= platsmp-pxa988.o
 endif
 
 # board support

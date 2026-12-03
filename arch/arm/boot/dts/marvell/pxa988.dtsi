@@ -14,6 +14,7 @@
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
+		enable-method = "marvell,pxa988-smp";
 
 		cpu0: cpu@0 {
 			device_type = "cpu";
@@ -40,6 +41,23 @@
 			#interrupt-cells = <3>;
 			reg = <0xd1dff000 0x1000>,
 			      <0xd1dfe100 0x100>;
+		};
+
+		scu: scu@d1dfe000 {
+			compatible = "arm,cortex-a9-scu";
+			reg = <0xd1dfe000 0x100>;
+		};
+
+		l2: cache-controller@d1dfb000 {
+			compatible = "arm,pl310-cache";
+			reg = <0xd1dfb000 0x1000>;
+			interrupts = <GIC_SPI 14 IRQ_TYPE_LEVEL_HIGH>;
+			cache-unified;
+			cache-level = <2>;
+			arm,tag-latency = <1 2 1>;
+			arm,data-latency = <1 2 1>;
+			prefetch-data = <1>;
+			prefetch-instr = <1>;
 		};
 
 		twd_timer: timer@d1dfe600 {
