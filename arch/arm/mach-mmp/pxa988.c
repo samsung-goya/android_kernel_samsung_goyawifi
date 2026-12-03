@@ -43,5 +43,7 @@ static const char *const pxa988_dt_board_compat[] __initconst = {
 DT_MACHINE_START(PXA988_DT, "Marvell PXA988/PXA986 (Device Tree)")
 	.map_io		= mmp_map_io,
 	.init_time	= pxa988_init_time,
+	.l2c_aux_val	= 0x30800000,
+	.l2c_aux_mask	= 0xfe7fffff,
 	.dt_compat	= pxa988_dt_board_compat,
 MACHINE_END

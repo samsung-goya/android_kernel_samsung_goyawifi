@@ -44,6 +44,7 @@ struct pxa988_apmu_clk_unit {
 struct pxa988_cpu_ro {
 	struct clk_hw hw;
 	void __iomem *base;
+	void __iomem *apbs;
 	bool is_twd;
 };
 
@@ -152,9 +153,13 @@ static u8 pxa988_cpu_get_parent(struct clk_hw *hw)
 	u32 val = (readl_relaxed(cpu->base + APMU_PLL_SEL_STATUS) >> 2) & 0x3;
 
 	/*
-	 * 0: pll1_624, 1: pll1_1248 (or pll3p if APBS switched),
+	 * 0: pll1_624, 1: pll1_1248 (or pll3p if APBS+0x108 bit 18 is set),
 	 * 2: pll2, 3: pll2p.
 	 */
+	if (val == 1 && cpu->apbs &&
+	    (readl_relaxed(cpu->apbs + 0x108) & BIT(18)))
+		return 4;
+
 	return val;
 }
 
@@ -193,7 +198,15 @@ static void __init pxa988_register_cpu_twd(struct mmp_clk_unit *unit,
 	struct pxa988_cpu_ro *cpu, *twd;
 	struct clk_init_data cpu_init = {};
 	struct clk_init_data twd_init = {};
+	struct device_node *mpmu_np;
+	void __iomem *apbs = NULL;
 	const char *twd_parent = "cpu_clk";
+
+	mpmu_np = of_find_compatible_node(NULL, NULL, "marvell,pxa988-mpmu");
+	if (mpmu_np) {
+		apbs = of_iomap(mpmu_np, 1);
+		of_node_put(mpmu_np);
+	}
 
 	cpu = kzalloc_obj(*cpu);
 	if (cpu) {
@@ -203,6 +216,7 @@ static void __init pxa988_register_cpu_twd(struct mmp_clk_unit *unit,
 		cpu_init.num_parents = ARRAY_SIZE(cpu_parent_names);
 		cpu_init.flags = CLK_GET_RATE_NOCACHE;
 		cpu->base = base;
+		cpu->apbs = apbs;
 		cpu->hw.init = &cpu_init;
 		if (!clk_hw_register(NULL, &cpu->hw))
 			mmp_clk_add(unit, PXA988_CLK_CPU, cpu->hw.clk);
