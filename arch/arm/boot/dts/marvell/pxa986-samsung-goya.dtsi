@@ -3,13 +3,22 @@
  * Common Device Tree Include for Samsung Galaxy Tab 3 Lite 7.0 (Goya)
  */
 
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
 #include "pxa988.dtsi"
+#include "pxa988-pinfunc.h"
 
 / {
 	compatible = "samsung,goya", "marvell,pxa986", "marvell,pxa988";
 
 	aliases {
 		serial0 = &uart0;
+		i2c0 = &twsi0;
+		i2c1 = &twsi1;
+		i2c2 = &twsi2;
+		i2c5 = &i2c_sensors;
+		i2c6 = &i2c_charger;
+		i2c7 = &i2c_muic;
 	};
 
 	chosen {
@@ -74,8 +83,168 @@
 			no-map;
 		};
 	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&gpio_keys_pins>;
+
+		key-volume-up {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&gpio 1 GPIO_ACTIVE_LOW>;
+			debounce-interval = <30>;
+		};
+
+		key-volume-down {
+			label = "Volume Down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			gpios = <&gpio 2 GPIO_ACTIVE_LOW>;
+			debounce-interval = <30>;
+		};
+
+		key-home {
+			label = "Home";
+			linux,code = <KEY_HOME>;
+			gpios = <&gpio 13 GPIO_ACTIVE_LOW>;
+			debounce-interval = <30>;
+			wakeup-source;
+		};
+	};
+
+	i2c_sensors: i2c-sensors {
+		compatible = "i2c-gpio";
+		pinctrl-names = "default";
+		pinctrl-0 = <&i2c_sensors_pins>;
+		scl-gpios = <&gpio 35 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		sda-gpios = <&gpio 36 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+
+	i2c_charger: i2c-charger {
+		compatible = "i2c-gpio";
+		pinctrl-names = "default";
+		pinctrl-0 = <&i2c_charger_pins>;
+		scl-gpios = <&gpio 16 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		sda-gpios = <&gpio 17 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+
+	i2c_muic: i2c-muic {
+		compatible = "i2c-gpio";
+		pinctrl-names = "default";
+		pinctrl-0 = <&i2c_muic_pins>;
+		scl-gpios = <&gpio 49 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		sda-gpios = <&gpio 50 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+&pmx {
+	uart0_pins: uart0-pins {
+		pinctrl-single,pins = <
+			GPIO47 AF6
+			GPIO48 AF6
+		>;
+		MFP_DEFAULT;
+	};
+
+	twsi0_pins: twsi0-pins {
+		pinctrl-single,pins = <
+			GPIO53 AF2
+			GPIO54 AF2
+		>;
+		MFP_DEFAULT;
+	};
+
+	twsi0_recovery_pins: twsi0-recovery-pins {
+		pinctrl-single,pins = <
+			GPIO53 AF0
+			GPIO54 AF0
+		>;
+		MFP_DEFAULT;
+	};
+
+	twsi1_pins: twsi1-pins {
+		pinctrl-single,pins = <
+			GPIO87 AF5
+			GPIO88 AF5
+		>;
+		MFP_DEFAULT;
+	};
+
+	twsi1_recovery_pins: twsi1-recovery-pins {
+		pinctrl-single,pins = <
+			GPIO87 AF0
+			GPIO88 AF0
+		>;
+		MFP_DEFAULT;
+	};
+
+	gpio_keys_pins: gpio-keys-pins {
+		pinctrl-single,pins = <
+			GPIO1 AF0
+			GPIO2 AF0
+			GPIO13 AF0
+		>;
+		MFP_PULL_UP;
+	};
+
+	i2c_sensors_pins: i2c-sensors-pins {
+		pinctrl-single,pins = <
+			GPIO35 AF0
+			GPIO36 AF0
+		>;
+		MFP_PULL_FLOAT;
+	};
+
+	i2c_charger_pins: i2c-charger-pins {
+		pinctrl-single,pins = <
+			GPIO16 AF0
+			GPIO17 AF0
+		>;
+		MFP_PULL_FLOAT;
+	};
+
+	i2c_muic_pins: i2c-muic-pins {
+		pinctrl-single,pins = <
+			GPIO49 AF0
+			GPIO50 AF0
+		>;
+		MFP_PULL_FLOAT;
+	};
+};
+
+&twsi0 {
+	pinctrl-names = "default", "recovery";
+	pinctrl-0 = <&twsi0_pins>;
+	pinctrl-1 = <&twsi0_recovery_pins>;
+	scl-gpios = <&gpio 53 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpio 54 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	status = "okay";
+};
+
+&twsi1 {
+	pinctrl-names = "default", "recovery";
+	pinctrl-0 = <&twsi1_pins>;
+	pinctrl-1 = <&twsi1_recovery_pins>;
+	scl-gpios = <&gpio 87 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpio 88 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	status = "okay";
+};
+
+&twsi2 {
+	status = "okay";
 };
 
 &uart0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart0_pins>;
 	status = "okay";
 };
