@@ -63,7 +63,7 @@
 		twd_timer: timer@d1dfe600 {
 			compatible = "arm,cortex-a9-twd-timer";
 			reg = <0xd1dfe600 0x20>;
-			interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_HIGH)>;
+			interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_EDGE_RISING)>;
 			clocks = <&apmu PXA988_CLK_TWD>;
 		};
 
@@ -79,6 +79,17 @@
 				interrupts = <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH>;
 				dma-channels = <32>;
 				#dma-cells = <2>;
+			};
+
+			rtc: rtc@10000 {
+				compatible = "mrvl,mmp-rtc";
+				reg = <0x10000 0x100>;
+				interrupts = <GIC_SPI 5 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "rtc 1Hz", "rtc alarm";
+				clocks = <&apbc PXA988_CLK_RTC>;
+				resets = <&apbc PXA988_CLK_RTC>;
+				status = "disabled";
 			};
 
 			twsi1: i2c@10800 {
@@ -190,8 +201,15 @@
 
 			mpmu: clock-controller@50000 {
 				compatible = "marvell,pxa988-mpmu", "syscon";
-				reg = <0x50000 0x1000>, <0x90000 0x1000>;
+				reg = <0x50000 0x2000>, <0x90000 0x1000>;
 				#clock-cells = <1>;
+			};
+
+			wdt: watchdog@80000 {
+				compatible = "marvell,pxa988-wdt";
+				reg = <0x80000 0x100>;
+				marvell,mpmu = <&mpmu>;
+				marvell,rtc = <&rtc>;
 			};
 		};
 

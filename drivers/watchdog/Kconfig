@@ -625,6 +625,15 @@ config SA1100_WATCHDOG
 	  To compile this driver as a module, choose M here: the
 	  module will be called sa1100_wdt.
 
+config PXA988_WATCHDOG
+	tristate "Marvell PXA988/PXA986 watchdog"
+	depends on ARCH_MMP || COMPILE_TEST
+	select WATCHDOG_CORE
+	select MFD_SYSCON
+	help
+	  Watchdog timer and hardware reboot support for Marvell PXA988
+	  and PXA986 SoCs.
+
 config DW_WATCHDOG
 	tristate "Synopsys DesignWare watchdog"
 	depends on HAS_IOMEM
