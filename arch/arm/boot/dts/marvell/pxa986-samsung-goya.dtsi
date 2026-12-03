@@ -26,6 +26,10 @@
 			height = <600>;
 			stride = <4096>;
 			format = "x8r8g8b8";
+			clocks = <&apmu PXA988_CLK_DISP_AXI>,
+				 <&apmu PXA988_CLK_DISP1>,
+				 <&apmu PXA988_CLK_DSI_PHY_SLOW>,
+				 <&mpmu PXA988_CLK_VCXO_OUT>;
 		};
 	};
 

@@ -3,6 +3,7 @@
  * Device Tree Include for Marvell PXA988/PXA986 SoC
  */
 
+#include <dt-bindings/clock/marvell,pxa988.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 
 / {
@@ -27,27 +28,6 @@
 		};
 	};
 
-	/* Temporary Phase 01 fixed clocks; replaced by APBC/APMU in Phase 02 */
-	clocks {
-		timer_clk: timer-clock {
-			compatible = "fixed-clock";
-			#clock-cells = <0>;
-			clock-frequency = <3250000>;
-		};
-
-		uart_clk: uart-clock {
-			compatible = "fixed-clock";
-			#clock-cells = <0>;
-			clock-frequency = <14745600>;
-		};
-
-		twd_clk: twd-clock {
-			compatible = "fixed-clock";
-			#clock-cells = <0>;
-			clock-frequency = <600000000>;
-		};
-	};
-
 	soc {
 		#address-cells = <1>;
 		#size-cells = <1>;
@@ -66,7 +46,7 @@
 			compatible = "arm,cortex-a9-twd-timer";
 			reg = <0xd1dfe600 0x20>;
 			interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_HIGH)>;
-			clocks = <&twd_clk>;
+			clocks = <&apmu PXA988_CLK_TWD>;
 		};
 
 		apb@d4000000 {
@@ -79,7 +59,14 @@
 				compatible = "mrvl,mmp-timer";
 				reg = <0x14000 0xc8>;
 				interrupts = <GIC_SPI 13 IRQ_TYPE_LEVEL_HIGH>;
-				clocks = <&timer_clk>;
+				clocks = <&apbc PXA988_CLK_TIMER0>;
+			};
+
+			apbc: clock-controller@15000 {
+				compatible = "marvell,pxa988-apbc";
+				reg = <0x15000 0x1000>;
+				#clock-cells = <1>;
+				#reset-cells = <1>;
 			};
 
 			uart0: serial@17000 {
@@ -88,8 +75,22 @@
 				reg-shift = <2>;
 				reg-io-width = <4>;
 				interrupts = <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>;
-				clocks = <&uart_clk>;
+				clocks = <&apbc PXA988_CLK_UART0>;
+				resets = <&apbc PXA988_CLK_UART0>;
 				status = "disabled";
+			};
+
+			apbcp: clock-controller@3b000 {
+				compatible = "marvell,pxa988-apbcp";
+				reg = <0x3b000 0x1000>;
+				#clock-cells = <1>;
+				#reset-cells = <1>;
+			};
+
+			mpmu: clock-controller@50000 {
+				compatible = "marvell,pxa988-mpmu", "syscon";
+				reg = <0x50000 0x1000>, <0x90000 0x1000>;
+				#clock-cells = <1>;
 			};
 		};
 
@@ -103,6 +104,12 @@
 				compatible = "marvell,pxa988-wakeupgen";
 				reg = <0x82000 0x300>;
 				mrvl,intc-nr-irqs = <64>;
+			};
+
+			apmu: clock-controller@82800 {
+				compatible = "marvell,pxa988-apmu", "syscon";
+				reg = <0x82800 0x1000>;
+				#clock-cells = <1>;
 			};
 		};
 	};

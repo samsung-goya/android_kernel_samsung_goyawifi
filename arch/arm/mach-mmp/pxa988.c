@@ -8,6 +8,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/of.h>
+#include <linux/of_clk.h>
 #include <asm/mach/arch.h>
 
 #include "addr-map.h"
@@ -29,6 +30,7 @@ static void __init pxa988_init_time(void)
 	writel_relaxed(APBC_APBCLK | APBC_FNCLK | APBC_FNCLKSEL(3),
 		       APBC_MMPX_TIMER0);
 
+	of_clk_init(NULL);
 	timer_probe();
 }
 

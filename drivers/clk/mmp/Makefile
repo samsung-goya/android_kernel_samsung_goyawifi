@@ -14,4 +14,7 @@ obj-$(CONFIG_COMMON_CLK_MMP2_AUDIO) += clk-audio.o
 obj-$(CONFIG_COMMON_CLK_PXA1908) += clk-pxa1908-apbc.o clk-pxa1908-apbcp.o \
 	clk-pxa1908-mpmu.o clk-pxa1908-apmu.o
 
+obj-$(CONFIG_COMMON_CLK_PXA988) += clk-pxa988-apbc.o clk-pxa988-apbcp.o \
+	clk-pxa988-mpmu.o clk-pxa988-apmu.o
+
 obj-$(CONFIG_ARCH_MMP) += clk-of-pxa1928.o
