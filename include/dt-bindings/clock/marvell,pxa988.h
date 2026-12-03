@@ -1,0 +1,81 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause */
+#ifndef __DTS_MARVELL_PXA988_CLOCK_H
+#define __DTS_MARVELL_PXA988_CLOCK_H
+
+/* MPMU clocks */
+#define PXA988_CLK_CLK32		1
+#define PXA988_CLK_VCTCXO		2
+#define PXA988_CLK_PLL1_624		3
+#define PXA988_CLK_PLL1_416		4
+#define PXA988_CLK_PLL1_1248		5
+#define PXA988_CLK_PLL1_D2		6
+#define PXA988_CLK_PLL1_D4		7
+#define PXA988_CLK_PLL1_D6		8
+#define PXA988_CLK_PLL1_D8		9
+#define PXA988_CLK_PLL1_D12		10
+#define PXA988_CLK_PLL1_D13		11
+#define PXA988_CLK_PLL1_D16		12
+#define PXA988_CLK_PLL1_D24		13
+#define PXA988_CLK_PLL1_D48		14
+#define PXA988_CLK_PLL1_D96		15
+#define PXA988_CLK_PLL1_D192		16
+#define PXA988_CLK_PLL1_208		17
+#define PXA988_CLK_PLL1_117		18
+#define PXA988_CLK_PLL1_32		19
+#define PXA988_CLK_UART_PLL		20
+#define PXA988_CLK_VCXO_OUT		21
+#define PXA988_CLK_PLL2_VCO		22
+#define PXA988_CLK_PLL2			23
+#define PXA988_CLK_PLL2P		24
+#define PXA988_CLK_PLL3_VCO		25
+#define PXA988_CLK_PLL3			26
+#define PXA988_CLK_PLL3P		27
+
+/* APBC clocks & resets */
+#define PXA988_CLK_UART0		1
+#define PXA988_CLK_UART1		2
+#define PXA988_CLK_GPIO			3
+#define PXA988_CLK_PWM0			4
+#define PXA988_CLK_PWM1			5
+#define PXA988_CLK_PWM2			6
+#define PXA988_CLK_PWM3			7
+#define PXA988_CLK_SSP0			8
+#define PXA988_CLK_SSP1			9
+#define PXA988_CLK_IPC			10
+#define PXA988_CLK_RTC			11
+#define PXA988_CLK_TWSI0		12
+#define PXA988_CLK_KPC			13
+#define PXA988_CLK_TIMER0		14
+#define PXA988_CLK_THERMAL		15
+#define PXA988_CLK_TWSI1		16
+
+/* APBCP clocks & resets */
+#define PXA988_CLK_UART2		1
+#define PXA988_CLK_TWSI2		2
+#define PXA988_CLK_SSP4			3
+#define PXA988_CLK_RIPC			4
+
+/* APMU clocks */
+#define PXA988_CLK_PLL1_416_GATE	1
+#define PXA988_CLK_PLL1_624_GATE	2
+#define PXA988_CLK_SDH_AXI		3
+#define PXA988_CLK_SDH0			4
+#define PXA988_CLK_SDH1			5
+#define PXA988_CLK_SDH2			6
+#define PXA988_CLK_USB			7
+#define PXA988_CLK_DISP_AXI		8
+#define PXA988_CLK_DISP1		9
+#define PXA988_CLK_DSI_PLL		10
+#define PXA988_CLK_DSI_PHY_SLOW		11
+#define PXA988_CLK_CCIC0		12
+#define PXA988_CLK_GC_ACLK		13
+#define PXA988_CLK_GC			14
+#define PXA988_CLK_GC2D_ACLK		15
+#define PXA988_CLK_GC2D			16
+#define PXA988_CLK_VPU_ACLK		17
+#define PXA988_CLK_VPU			18
+#define PXA988_CLK_GEU			19
+#define PXA988_CLK_CPU			20
+#define PXA988_CLK_TWD			21
+
+#endif /* __DTS_MARVELL_PXA988_CLOCK_H */
