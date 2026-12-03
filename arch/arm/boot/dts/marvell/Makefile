@@ -4,7 +4,8 @@ dtb-$(CONFIG_ARCH_MMP) += \
 	pxa910-dkb.dtb \
 	mmp2-brownstone.dtb \
 	mmp2-olpc-xo-1-75.dtb \
-	mmp3-dell-ariel.dtb
+	mmp3-dell-ariel.dtb \
+	pxa986-samsung-goyawifi.dtb
 dtb-$(CONFIG_ARCH_ORION5X) += \
 	orion5x-kuroboxpro.dtb \
 	orion5x-lacie-d2-network.dtb \

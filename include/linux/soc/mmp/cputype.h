@@ -62,4 +62,27 @@ static inline int cpu_is_mmp3_b0(void)
 #define cpu_is_mmp3_b0()	(0)
 #endif
 
+#ifdef CONFIG_MACH_PXA988_DT
+static inline int cpu_is_pxa988(void)
+{
+	return (mmp_chip_id & 0xffff) == 0xc988 ||
+	       (mmp_chip_id & 0xffff) == 0xc928;
+}
+
+static inline int cpu_is_pxa986(void)
+{
+	return (mmp_chip_id & 0xffff) == 0xc986 ||
+	       (mmp_chip_id & 0xffff) == 0xc926;
+}
+
+static inline int cpu_is_pxa98x(void)
+{
+	return cpu_is_pxa988() || cpu_is_pxa986();
+}
+#else
+#define cpu_is_pxa988()		(0)
+#define cpu_is_pxa986()		(0)
+#define cpu_is_pxa98x()		(0)
+#endif
+
 #endif /* __ASM_MACH_CPUTYPE_H */

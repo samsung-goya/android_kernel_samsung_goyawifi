@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Common Device Tree Include for Samsung Galaxy Tab 3 Lite 7.0 (Goya)
+ */
+
+#include "pxa988.dtsi"
+
+/ {
+	compatible = "samsung,goya", "marvell,pxa986", "marvell,pxa988";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		bootargs = "console=tty0 fbcon=font:TER16x32 ignore_loglevel";
+
+		framebuffer0: framebuffer@17000000 {
+			compatible = "simple-framebuffer";
+			memory-region = <&fb_mem>;
+			width = <1024>;
+			height = <600>;
+			stride = <4096>;
+			format = "x8r8g8b8";
+		};
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x40000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		obm@0 {
+			reg = <0x00000000 0x00100000>;
+			no-map;
+		};
+
+		cp@6000000 {
+			reg = <0x06000000 0x02000000>;
+			no-map;
+		};
+
+		pm@8000000 {
+			reg = <0x08000000 0x00100000>;
+			no-map;
+		};
+
+		ramoops@8100000 {
+			compatible = "ramoops";
+			reg = <0x08100000 0x00080000>;
+			console-size = <0x00040000>;
+			ftrace-size = <0x00020000>;
+			pmsg-size = <0x00020000>;
+			ecc-size = <16>;
+			mem-type = <1>;
+			no-map;
+		};
+
+		fb_mem: framebuffer@17000000 {
+			reg = <0x17000000 0x00800000>;
+			no-map;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
