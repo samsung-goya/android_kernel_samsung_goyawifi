@@ -17,6 +17,7 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/of.h>
+#include <linux/platform_device.h>
 #include <linux/regulator/of_regulator.h>
 
 /* LDO1 with DVC[0..3] */
@@ -63,6 +64,9 @@
 #define PM800_LDO_ENA2_1	(0x56)
 #define PM800_LDO_ENA2_2	(0x57)
 #define PM800_LDO_ENA2_3	(0x58)
+
+#define PM822_MISC_EN1		(0x54)
+#define PM822_ID_VOUTSW		PM800_ID_RG_MAX
 
 #define PM800_BUCK1_MISC1	(0x78)
 #define PM800_BUCK3_MISC1	(0x7E)
@@ -139,10 +143,16 @@ static const struct linear_range buck1_volt_range[] = {
 	REGULATOR_LINEAR_RANGE(1600000, 0x50, 0x54, 50000),
 };
 
-/* BUCK 2~5 have same ranges. */
+/* BUCK 2~5 have same ranges on 88PM800 (BUCK 2~4 on 88PM822). */
 static const struct linear_range buck2_5_volt_range[] = {
 	REGULATOR_LINEAR_RANGE(600000, 0, 0x4f, 12500),
 	REGULATOR_LINEAR_RANGE(1600000, 0x50, 0x72, 50000),
+};
+
+/* 88PM822 BUCK5 extends to 3.95 V (0x7f). */
+static const struct linear_range buck5_822_volt_range[] = {
+	REGULATOR_LINEAR_RANGE(600000, 0, 0x4f, 12500),
+	REGULATOR_LINEAR_RANGE(1600000, 0x50, 0x7f, 50000),
 };
 
 static const unsigned int ldo1_volt_table[] = {
@@ -163,6 +173,25 @@ static const unsigned int ldo3_17_volt_table[] = {
 /* LDO 18~19 have same voltage table. */
 static const unsigned int ldo18_19_volt_table[] = {
 	1700000, 1800000, 1900000, 2500000, 2800000, 2900000, 3100000, 3300000,
+};
+
+/* 88PM822 LDO voltage tables */
+static const unsigned int ldo1_2_822_volt_table[] = {
+	1700000, 1800000, 1900000, 2500000, 2800000, 2900000, 3100000, 3300000,
+};
+
+static const unsigned int ldo3_11_822_volt_table[] = {
+	1200000, 1250000, 1700000, 1800000, 1850000, 1900000, 2500000, 2600000,
+	2700000, 2750000, 2800000, 2850000, 2900000, 3000000, 3100000, 3300000,
+};
+
+static const unsigned int ldo12_822_volt_table[] = {
+	600000,  650000,  700000,  750000,  800000,  850000,  900000,  950000,
+	1000000, 1050000, 1100000, 1150000, 1200000, 1300000, 1400000, 1500000,
+};
+
+static const unsigned int ldo14_822_volt_table[] = {
+	1700000, 1800000, 1900000, 2000000, 2100000, 2500000, 2700000, 2800000,
 };
 
 static int pm800_get_current_limit(struct regulator_dev *rdev)
@@ -194,6 +223,12 @@ static const struct regulator_ops pm800_volt_table_ops = {
 	.get_current_limit	= pm800_get_current_limit,
 };
 
+static const struct regulator_ops pm822_switch_ops = {
+	.enable			= regulator_enable_regmap,
+	.disable		= regulator_disable_regmap,
+	.is_enabled		= regulator_is_enabled_regmap,
+};
+
 /* The array is indexed by id(PM800_ID_XXX) */
 static struct pm800_regulator_info pm800_regulator_info[] = {
 	PM800_BUCK(buck1, BUCK1, BUCK_ENA, 0, 3000000, buck1_volt_range, 0x55),
@@ -223,13 +258,59 @@ static struct pm800_regulator_info pm800_regulator_info[] = {
 	PM800_LDO(ldo19, LDO19, LDO_ENA1_3, 2, 200000, ldo18_19_volt_table),
 };
 
+static struct pm800_regulator_info pm822_regulator_info[] = {
+	PM800_BUCK(buck1, BUCK1, BUCK_ENA, 0, 3500000, buck1_volt_range, 0x55),
+	PM800_BUCK(buck2, BUCK2, BUCK_ENA, 1, 750000, buck2_5_volt_range, 0x73),
+	PM800_BUCK(buck3, BUCK3, BUCK_ENA, 2, 1500000, buck2_5_volt_range, 0x73),
+	PM800_BUCK(buck4, BUCK4, BUCK_ENA, 3, 750000, buck2_5_volt_range, 0x73),
+	PM800_BUCK(buck5, BUCK5, BUCK_ENA, 4, 1500000, buck5_822_volt_range, 0x80),
+
+	PM800_LDO(ldo1, LDO1, LDO_ENA1_1, 0, 100000, ldo1_2_822_volt_table),
+	PM800_LDO(ldo2, LDO2, LDO_ENA1_1, 1, 100000, ldo1_2_822_volt_table),
+	PM800_LDO(ldo3, LDO3, LDO_ENA1_1, 2, 400000, ldo3_11_822_volt_table),
+	PM800_LDO(ldo4, LDO4, LDO_ENA1_1, 3, 400000, ldo3_11_822_volt_table),
+	PM800_LDO(ldo5, LDO5, LDO_ENA1_1, 4, 200000, ldo3_11_822_volt_table),
+	PM800_LDO(ldo6, LDO6, LDO_ENA1_1, 5, 200000, ldo3_11_822_volt_table),
+	PM800_LDO(ldo7, LDO7, LDO_ENA1_1, 6, 100000, ldo3_11_822_volt_table),
+	PM800_LDO(ldo8, LDO8, LDO_ENA1_1, 7, 100000, ldo3_11_822_volt_table),
+	PM800_LDO(ldo9, LDO9, LDO_ENA1_2, 0, 200000, ldo3_11_822_volt_table),
+	PM800_LDO(ldo10, LDO10, LDO_ENA1_2, 1, 400000, ldo3_11_822_volt_table),
+	PM800_LDO(ldo11, LDO11, LDO_ENA1_2, 2, 200000, ldo3_11_822_volt_table),
+	PM800_LDO(ldo12, LDO12, LDO_ENA1_2, 3, 400000, ldo12_822_volt_table),
+	PM800_LDO(ldo13, LDO13, LDO_ENA1_2, 4, 100000, ldo1_2_822_volt_table),
+	PM800_LDO(ldo14, LDO14, LDO_ENA1_2, 5, 8000, ldo14_822_volt_table),
+	{
+		.desc = {
+			.name			= "VOUTSW",
+			.of_match		= of_match_ptr("voutsw"),
+			.regulators_node	= of_match_ptr("regulators"),
+			.ops			= &pm822_switch_ops,
+			.type			= REGULATOR_VOLTAGE,
+			.id			= PM822_ID_VOUTSW,
+			.owner			= THIS_MODULE,
+			.enable_reg		= PM822_MISC_EN1,
+			.enable_mask		= BIT(4),
+		},
+	},
+};
+
 static int pm800_regulator_probe(struct platform_device *pdev)
 {
 	struct pm80x_chip *chip = dev_get_drvdata(pdev->dev.parent);
 	struct pm80x_platform_data *pdata = dev_get_platdata(pdev->dev.parent);
+	struct pm800_regulator_info *info;
 	struct regulator_config config = { };
 	struct regulator_init_data *init_data;
+	unsigned int num_regulators;
 	int i, ret;
+
+	if (chip->type == CHIP_PM822) {
+		info = pm822_regulator_info;
+		num_regulators = ARRAY_SIZE(pm822_regulator_info);
+	} else {
+		info = pm800_regulator_info;
+		num_regulators = PM800_ID_RG_MAX;
+	}
 
 	if (pdata && pdata->num_regulators) {
 		unsigned int count = 0;
@@ -245,10 +326,12 @@ static int pm800_regulator_probe(struct platform_device *pdev)
 
 	config.dev = chip->dev;
 	config.regmap = chip->subchip->regmap_power;
-	for (i = 0; i < PM800_ID_RG_MAX; i++) {
+	for (i = 0; i < num_regulators; i++) {
 		struct regulator_dev *regulator;
 
 		if (pdata && pdata->num_regulators) {
+			if (i >= ARRAY_SIZE(pdata->regulators))
+				continue;
 			init_data = pdata->regulators[i];
 			if (!init_data)
 				continue;
@@ -256,14 +339,14 @@ static int pm800_regulator_probe(struct platform_device *pdev)
 			config.init_data = init_data;
 		}
 
-		config.driver_data = &pm800_regulator_info[i];
+		config.driver_data = &info[i];
 
 		regulator = devm_regulator_register(&pdev->dev,
-				&pm800_regulator_info[i].desc, &config);
+						    &info[i].desc, &config);
 		if (IS_ERR(regulator)) {
 			ret = PTR_ERR(regulator);
 			dev_err(&pdev->dev, "Failed to register %s\n",
-					pm800_regulator_info[i].desc.name);
+				info[i].desc.name);
 			return ret;
 		}
 	}
@@ -271,11 +354,27 @@ static int pm800_regulator_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static const struct platform_device_id pm800_regulator_id_table[] = {
+	{ "88pm80x-regulator", CHIP_PM800 },
+	{ "88pm822-regulator", CHIP_PM822 },
+	{ }
+};
+MODULE_DEVICE_TABLE(platform, pm800_regulator_id_table);
+
+static const struct of_device_id pm800_regulator_of_match[] = {
+	{ .compatible = "marvell,88pm80x-regulator", .data = (void *)CHIP_PM800 },
+	{ .compatible = "marvell,88pm822-regulator", .data = (void *)CHIP_PM822 },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, pm800_regulator_of_match);
+
 static struct platform_driver pm800_regulator_driver = {
 	.driver		= {
 		.name	= "88pm80x-regulator",
+		.of_match_table = pm800_regulator_of_match,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
+	.id_table	= pm800_regulator_id_table,
 	.probe		= pm800_regulator_probe,
 };
 

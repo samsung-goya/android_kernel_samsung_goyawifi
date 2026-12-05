@@ -39,6 +39,10 @@
 				 <&apmu PXA988_CLK_DISP1>,
 				 <&apmu PXA988_CLK_DSI_PHY_SLOW>,
 				 <&mpmu PXA988_CLK_VCXO_OUT>;
+			lcd-supply = <&reg_lcd_3v3>;
+			lvds-supply = <&reg_lvds_3v3>;
+			lvds1v8-supply = <&ldo9>;
+			lvds1v2-supply = <&ldo12>;
 		};
 	};
 
@@ -144,6 +148,52 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 	};
+
+	reg_lcd_3v3: regulator-lcd-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "v_lcd_3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&lcd_pwr_pins>;
+		gpio = <&gpio 9 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+
+	reg_lvds_3v3: regulator-lvds-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "v_lvds_3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&lvds_pwr_pins>;
+		gpio = <&gpio 19 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+
+	reg_cam_io_1v8: regulator-cam-io-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "v_cam_io_1v8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_io_pwr_pins>;
+		gpio = <&gpio 79 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	reg_cam_a_2v8: regulator-cam-a-2v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "v_cam_a_2v8";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_a_pwr_pins>;
+		gpio = <&gpio 80 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
 };
 
 &pmx {
@@ -219,6 +269,34 @@
 		>;
 		MFP_PULL_FLOAT;
 	};
+
+	lcd_pwr_pins: lcd-pwr-pins {
+		pinctrl-single,pins = <
+			GPIO9 AF0
+		>;
+		MFP_DEFAULT;
+	};
+
+	lvds_pwr_pins: lvds-pwr-pins {
+		pinctrl-single,pins = <
+			GPIO19 AF0
+		>;
+		MFP_DEFAULT;
+	};
+
+	cam_io_pwr_pins: cam-io-pwr-pins {
+		pinctrl-single,pins = <
+			GPIO79 AF0
+		>;
+		MFP_DEFAULT;
+	};
+
+	cam_a_pwr_pins: cam-a-pwr-pins {
+		pinctrl-single,pins = <
+			GPIO80 AF0
+		>;
+		MFP_DEFAULT;
+	};
 };
 
 &twsi0 {
@@ -249,6 +327,153 @@
 		interrupt-controller;
 		#interrupt-cells = <1>;
 		system-power-controller;
+
+		regulators {
+			compatible = "marvell,88pm822-regulator";
+
+			buck1: buck1 {
+				regulator-name = "vcc_main";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			buck2: buck2 {
+				regulator-name = "v_buck2";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			buck3: buck3 {
+				regulator-name = "v_buck3";
+				regulator-min-microvolt = <1250000>;
+				regulator-max-microvolt = <1250000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			buck4: buck4 {
+				regulator-name = "v_rf_vdd";
+				regulator-min-microvolt = <1850000>;
+				regulator-max-microvolt = <1850000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			buck5: buck5 {
+				regulator-name = "v_cam_c";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <3950000>;
+			};
+
+			ldo1: ldo1 {
+				regulator-name = "v_tsp_3v3";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+			};
+
+			ldo2: ldo2 {
+				regulator-name = "v_dig_1v8";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1900000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo3: ldo3 {
+				regulator-name = "v_cam_avdd";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo4: ldo4 {
+				regulator-name = "vmmc";
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			ldo5: ldo5 {
+				regulator-name = "vqmmc";
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			ldo6: ldo6 {
+				regulator-name = "v_usim1";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3000000>;
+				regulator-boot-on;
+			};
+
+			ldo7: ldo7 {
+				regulator-name = "v_ramp";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo8: ldo8 {
+				regulator-name = "v_usb_3v1";
+				regulator-min-microvolt = <3100000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo9: ldo9 {
+				regulator-name = "v_lvds_1v8";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-boot-on;
+			};
+
+			ldo10: ldo10 {
+				regulator-name = "v_wib_3v3";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo11: ldo11 {
+				regulator-name = "v_sensor";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo12: ldo12 {
+				regulator-name = "v_lvds_1v2";
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <1200000>;
+				regulator-boot-on;
+			};
+
+			ldo13: ldo13 {
+				regulator-name = "v_gps_1v8";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo14: ldo14 {
+				regulator-name = "v_micbias";
+				regulator-min-microvolt = <1700000>;
+				regulator-max-microvolt = <2800000>;
+			};
+
+			voutsw: voutsw {
+				regulator-name = "v_buck2_sw";
+			};
+		};
 	};
 };
 

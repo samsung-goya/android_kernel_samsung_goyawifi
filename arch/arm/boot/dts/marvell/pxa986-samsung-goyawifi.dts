@@ -12,3 +12,18 @@
 	compatible = "samsung,goyawifi", "samsung,goya",
 		     "marvell,pxa986", "marvell,pxa988";
 };
+
+/* Wi-Fi-only variant omits 3G modem RF, USIM1, and RF ramp rails. */
+&buck4 {
+	/delete-property/ regulator-boot-on;
+	/delete-property/ regulator-always-on;
+};
+
+&ldo6 {
+	/delete-property/ regulator-boot-on;
+};
+
+&ldo7 {
+	/delete-property/ regulator-boot-on;
+	/delete-property/ regulator-always-on;
+};
