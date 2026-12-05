@@ -20,12 +20,15 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
+#include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/err.h>
 #include <linux/i2c.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/88pm80x.h>
+#include <linux/of.h>
+#include <linux/reboot.h>
 #include <linux/slab.h>
 
 /* Interrupt Registers */
@@ -128,6 +131,7 @@ static const struct resource rtc_resources[] = {
 static struct mfd_cell rtc_devs[] = {
 	{
 	 .name = "88pm80x-rtc",
+	 .of_compatible = "marvell,88pm80x-rtc",
 	 .num_resources = ARRAY_SIZE(rtc_resources),
 	 .resources = &rtc_resources[0],
 	 .id = -1,
@@ -141,6 +145,7 @@ static struct resource onkey_resources[] = {
 static const struct mfd_cell onkey_devs[] = {
 	{
 	 .name = "88pm80x-onkey",
+	 .of_compatible = "marvell,88pm80x-onkey",
 	 .num_resources = 1,
 	 .resources = &onkey_resources[0],
 	 .id = -1,
@@ -150,6 +155,23 @@ static const struct mfd_cell onkey_devs[] = {
 static const struct mfd_cell regulator_devs[] = {
 	{
 	 .name = "88pm80x-regulator",
+	 .of_compatible = "marvell,88pm80x-regulator",
+	 .id = -1,
+	},
+};
+
+static const struct mfd_cell pm822_regulator_devs[] = {
+	{
+	 .name = "88pm822-regulator",
+	 .of_compatible = "marvell,88pm822-regulator",
+	 .id = -1,
+	},
+};
+
+static const struct mfd_cell pm822_gpadc_devs[] = {
+	{
+	 .name = "88pm822-gpadc",
+	 .of_compatible = "marvell,88pm822-gpadc",
 	 .id = -1,
 	},
 };
@@ -341,16 +363,125 @@ static int device_rtc_init(struct pm80x_chip *chip,
 static int device_regulator_init(struct pm80x_chip *chip,
 					   struct pm80x_platform_data *pdata)
 {
+	const struct mfd_cell *cells = regulator_devs;
+	int n_cells = ARRAY_SIZE(regulator_devs);
 	int ret;
 
-	ret = mfd_add_devices(chip->dev, 0, &regulator_devs[0],
-			      ARRAY_SIZE(regulator_devs), NULL, 0, NULL);
+	if (chip->type == CHIP_PM822) {
+		cells = pm822_regulator_devs;
+		n_cells = ARRAY_SIZE(pm822_regulator_devs);
+	}
+
+	ret = mfd_add_devices(chip->dev, 0, cells, n_cells, NULL, 0, NULL);
 	if (ret) {
 		dev_err(chip->dev, "Failed to add regulator subdev\n");
 		return ret;
 	}
 
 	return 0;
+}
+
+static int pm822_reboot_notifier(struct notifier_block *nb,
+				 unsigned long action, void *data)
+{
+	struct pm80x_chip *chip = container_of(nb, struct pm80x_chip, reboot_nb);
+	const char *cmd = data;
+	unsigned int val;
+	int ret;
+
+	if (action != SYS_RESTART)
+		return NOTIFY_DONE;
+
+	/*
+	 * S-Boot latches a sticky recovery state upon seeing
+	 * PM822_REBOOT_RECOVERY (0x06) in PM822_GENERAL_USE_REG (0xef) and
+	 * only clears it on PM822_BOOT_BY_RECOVERY_DONE (0x0c), not on
+	 * PM822_BOOT_BY_INTENDED_RESET (0x08). Default normal reboots to
+	 * PM822_BOOT_BY_RECOVERY_DONE so exiting recovery via standard
+	 * reboot / init never loops back into recovery.
+	 */
+	val = PM822_BOOT_BY_RECOVERY_DONE;
+	if (cmd) {
+		if (!strcmp(cmd, "recovery"))
+			val = PM822_REBOOT_RECOVERY;
+		else if (!strcmp(cmd, "bootloader") || !strcmp(cmd, "download"))
+			val = PM822_REBOOT_DOWNLOAD;
+	}
+
+	ret = regmap_update_bits(chip->regmap, PM822_GENERAL_USE_REG,
+				 PM822_REBOOT_DN_MASK, val);
+	dev_info(chip->dev, "reboot action=%lu cmd='%s' -> reg 0xef=0x%02x (ret=%d)\n",
+		 action, cmd ? cmd : "(null)", val, ret);
+
+	return NOTIFY_DONE;
+}
+
+static int pm822_hw_init(struct pm80x_chip *chip)
+{
+	unsigned int reason = 0;
+	int ret;
+
+	/*
+	 * 88PM822 silicon errata: fix half-speed buck switching frequency,
+	 * enable low-jitter 32 kHz XO outputs 1 & 2, and configure VSYS
+	 * power-off guard + POWER_HOLD.
+	 */
+	ret = regmap_write(chip->regmap, PM822_OSC_CTRL4, 0x1f);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_write(chip->regmap, PM800_LOW_POWER2, 0x30);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_set_bits(chip->regmap, PM800_RTC_CONTROL, BIT(7));
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_write(chip->regmap, PM800_RTC_MISC2, 0x0a);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_set_bits(chip->regmap, PM800_RTC_MISC5, BIT(0));
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_set_bits(chip->regmap, PM800_WAKEUP1,
+			      PM800_WAKEUP1_PWR_HOLD);
+	if (ret < 0)
+		return ret;
+
+	if (regmap_read(chip->regmap, PM822_GENERAL_USE_REG, &reason) == 0) {
+		dev_info(chip->dev, "88PM822 general use reg = 0x%02x\n",
+			 reason);
+		/*
+		 * Unconditionally reset 0xef to PM822_BOOT_BY_HW_RESET (0x07)
+		 * so any prior recovery/shutdown state is cleared on boot.
+		 */
+		regmap_write(chip->regmap, PM822_GENERAL_USE_REG,
+			     PM822_BOOT_BY_HW_RESET);
+	}
+
+	chip->reboot_nb.notifier_call = pm822_reboot_notifier;
+	ret = devm_register_reboot_notifier(chip->dev, &chip->reboot_nb);
+	if (ret)
+		return ret;
+
+	return 0;
+}
+
+static int pm800_power_off_handler(struct sys_off_data *data)
+{
+	struct pm80x_chip *chip = data->cb_data;
+
+	if (chip->type == CHIP_PM822)
+		regmap_write(chip->regmap, PM822_GENERAL_USE_REG,
+			     PM822_SHUTDOWN_BY_POWEROFF);
+
+	regmap_set_bits(chip->regmap, PM800_WAKEUP1, PM800_WAKEUP1_SW_PDOWN);
+	mdelay(1000);
+
+	return NOTIFY_DONE;
 }
 
 static int device_irq_init_800(struct pm80x_chip *chip)
@@ -402,16 +533,35 @@ static const struct regmap_irq_chip pm800_irq_chip = {
 	.ack_base = PM800_INT_STATUS1,
 };
 
+static const struct regmap_config pm822_power_regmap_config = {
+	.reg_bits = 8,
+	.val_bits = 8,
+	.max_register = 0x98,
+};
+
+static const struct regmap_config pm822_gpadc_regmap_config = {
+	.reg_bits = 8,
+	.val_bits = 8,
+	.max_register = 0xc7,
+};
+
 static int pm800_pages_init(struct pm80x_chip *chip)
 {
 	struct pm80x_subchip *subchip;
 	struct i2c_client *client = chip->client;
+	const struct regmap_config *power_cfg = &pm80x_regmap_config;
+	const struct regmap_config *gpadc_cfg = &pm80x_regmap_config;
 
 	int ret = 0;
 
 	subchip = chip->subchip;
 	if (!subchip || !subchip->power_page_addr || !subchip->gpadc_page_addr)
 		return -ENODEV;
+
+	if (chip->type == CHIP_PM822) {
+		power_cfg = &pm822_power_regmap_config;
+		gpadc_cfg = &pm822_gpadc_regmap_config;
+	}
 
 	/* PM800 block power page */
 	subchip->power_page = i2c_new_dummy_device(client->adapter,
@@ -422,7 +572,7 @@ static int pm800_pages_init(struct pm80x_chip *chip)
 	}
 
 	subchip->regmap_power = devm_regmap_init_i2c(subchip->power_page,
-						     &pm80x_regmap_config);
+						     power_cfg);
 	if (IS_ERR(subchip->regmap_power)) {
 		ret = PTR_ERR(subchip->regmap_power);
 		dev_err(chip->dev,
@@ -441,7 +591,7 @@ static int pm800_pages_init(struct pm80x_chip *chip)
 	}
 
 	subchip->regmap_gpadc = devm_regmap_init_i2c(subchip->gpadc_page,
-						     &pm80x_regmap_config);
+						     gpadc_cfg);
 	if (IS_ERR(subchip->regmap_gpadc)) {
 		ret = PTR_ERR(subchip->regmap_gpadc);
 		dev_err(chip->dev,
@@ -519,6 +669,16 @@ static int device_800_init(struct pm80x_chip *chip,
 		goto out;
 	}
 
+	if (chip->type == CHIP_PM822) {
+		ret = mfd_add_devices(chip->dev, 0, pm822_gpadc_devs,
+				      ARRAY_SIZE(pm822_gpadc_devs), NULL, 0,
+				      NULL);
+		if (ret) {
+			dev_err(chip->dev, "Failed to add gpadc subdev\n");
+			goto out;
+		}
+	}
+
 	return 0;
 out_dev:
 	mfd_remove_devices(chip->dev);
@@ -562,6 +722,27 @@ static int pm800_probe(struct i2c_client *client)
 		goto err_device_init;
 	}
 
+	if (chip->type == CHIP_PM822) {
+		ret = pm822_hw_init(chip);
+		if (ret) {
+			dev_err(chip->dev, "Failed to initialize 88PM822: %d\n",
+				ret);
+			goto err_device_init;
+		}
+	}
+
+	if (of_device_is_system_power_controller(chip->dev->of_node)) {
+		ret = devm_register_power_off_handler(chip->dev,
+						      pm800_power_off_handler,
+						      chip);
+		if (ret) {
+			dev_err(chip->dev,
+				"Failed to register power-off handler: %d\n",
+				ret);
+			goto err_device_init;
+		}
+	}
+
 	ret = device_800_init(chip, pdata);
 	if (ret) {
 		dev_err(chip->dev, "Failed to initialize 88pm800 devices\n");
@@ -592,9 +773,17 @@ static void pm800_remove(struct i2c_client *client)
 	pm80x_deinit();
 }
 
+static const struct of_device_id pm800_of_match[] = {
+	{ .compatible = "marvell,88pm800", .data = (void *)CHIP_PM800 },
+	{ .compatible = "marvell,88pm822", .data = (void *)CHIP_PM822 },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, pm800_of_match);
+
 static struct i2c_driver pm800_driver = {
 	.driver = {
 		.name = "88PM800",
+		.of_match_table = pm800_of_match,
 		.pm = pm_sleep_ptr(&pm80x_pm_ops),
 		},
 	.probe = pm800_probe,

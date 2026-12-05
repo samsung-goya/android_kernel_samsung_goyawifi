@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/i2c.h>
 #include <linux/mfd/88pm80x.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/err.h>
@@ -44,6 +45,7 @@ static struct pm80x_chip *g_pm80x_chip;
 const struct regmap_config pm80x_regmap_config = {
 	.reg_bits = 8,
 	.val_bits = 8,
+	.max_register = 0xef,
 };
 EXPORT_SYMBOL_GPL(pm80x_regmap_config);
 
@@ -93,6 +95,13 @@ int pm80x_init(struct i2c_client *client)
 		dev_err(chip->dev,
 			"Failed to detect Marvell 88PM800:ChipID[0x%x]\n", val);
 		return -EINVAL;
+	}
+
+	if (client->dev.of_node) {
+		const void *match_data = of_device_get_match_data(&client->dev);
+
+		if (match_data)
+			chip->type = (uintptr_t)match_data;
 	}
 
 	device_init_wakeup(&client->dev, 1);
