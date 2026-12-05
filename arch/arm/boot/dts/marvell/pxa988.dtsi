@@ -230,6 +230,36 @@
 				reg = <0x82800 0x1000>;
 				#clock-cells = <1>;
 			};
+
+			sdh0: mmc@80000 {
+				compatible = "mrvl,pxav3-mmc";
+				reg = <0x80000 0x120>;
+				interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&apmu PXA988_CLK_SDH0>,
+					 <&apmu PXA988_CLK_SDH_AXI>;
+				clock-names = "io", "core";
+				status = "disabled";
+			};
+
+			sdh1: mmc@80800 {
+				compatible = "mrvl,pxav3-mmc";
+				reg = <0x80800 0x120>;
+				interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&apmu PXA988_CLK_SDH1>,
+					 <&apmu PXA988_CLK_SDH_AXI>;
+				clock-names = "io", "core";
+				status = "disabled";
+			};
+
+			sdh2: mmc@81000 {
+				compatible = "mrvl,pxav3-mmc";
+				reg = <0x81000 0x120>;
+				interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&apmu PXA988_CLK_SDH2>,
+					 <&apmu PXA988_CLK_SDH_AXI>;
+				clock-names = "io", "core";
+				status = "disabled";
+			};
 		};
 	};
 };

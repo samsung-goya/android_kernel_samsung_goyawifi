@@ -21,6 +21,8 @@
 		i2c7 = &i2c_muic;
 		rtc0 = &pmic_rtc;
 		rtc1 = &rtc;
+		mmc0 = &sdh2;
+		mmc1 = &sdh0;
 	};
 
 	chosen {
@@ -299,6 +301,47 @@
 		>;
 		MFP_DEFAULT;
 	};
+
+	sdh0_pins: sdh0-pins {
+		pinctrl-single,pins = <
+			MMC1_DAT3 AF0
+			MMC1_DAT2 AF0
+			MMC1_DAT1 AF0
+			MMC1_DAT0 AF0
+			MMC1_CMD AF0
+		>;
+		MFP_PULL_UP;
+	};
+
+	sdh0_clk_pins: sdh0-clk-pins {
+		pinctrl-single,pins = <
+			MMC1_CLK AF0
+		>;
+		MFP_DEFAULT;
+	};
+
+	sdh0_cd_pins: sdh0-cd-pins {
+		pinctrl-single,pins = <
+			GPIO11 AF0
+		>;
+		MFP_DEFAULT;
+	};
+
+	sdh2_pins: sdh2-pins {
+		pinctrl-single,pins = <
+			DF_IO7 AF1
+			DF_IO6 AF1
+			DF_IO5 AF1
+			DF_IO4 AF1
+			DF_IO3 AF1
+			DF_IO2 AF1
+			DF_IO1 AF1
+			DF_IO0 AF1
+			DF_CLE_SM_OEn AF1
+			SM_SCLK AF1
+		>;
+		MFP_PULL_UP;
+	};
 };
 
 &twsi0 {
@@ -394,13 +437,13 @@
 			};
 
 			ldo4: ldo4 {
-				regulator-name = "vmmc";
+				regulator-name = "v_sd_vmmc";
 				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <3300000>;
 			};
 
 			ldo5: ldo5 {
-				regulator-name = "vqmmc";
+				regulator-name = "v_sd_vqmmc";
 				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <3300000>;
 			};
@@ -500,5 +543,29 @@
 &uart0 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&uart0_pins>;
+	status = "okay";
+};
+
+&sdh0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdh0_pins &sdh0_clk_pins &sdh0_cd_pins>;
+	bus-width = <4>;
+	cd-gpios = <&gpio 11 GPIO_ACTIVE_LOW>;
+	vmmc-supply = <&ldo4>;
+	vqmmc-supply = <&ldo5>;
+	no-1-8-v;
+	disable-wp;
+	mrvl,clk-delay-cycles = <0>;
+	status = "okay";
+};
+
+&sdh2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdh2_pins>;
+	bus-width = <8>;
+	non-removable;
+	mmc-ddr-1_8v;
+	mrvl,clk-delay-cycles = <15>;
+	max-frequency = <52000000>;
 	status = "okay";
 };

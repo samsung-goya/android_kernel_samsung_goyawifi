@@ -144,6 +144,17 @@
 #define GPIO123			0x00cc
 #define GPIO124			0x00d0
 
+#define DF_IO7			0x0024
+#define DF_IO6			0x0028
+#define DF_IO5			0x002c
+#define DF_IO4			0x0030
+#define DF_IO3			0x0034
+#define DF_IO2			0x0038
+#define DF_IO1			0x003c
+#define DF_IO0			0x0040
+#define DF_CLE_SM_OEn		0x005c
+#define SM_SCLK			0x0064
+
 #define MMC1_DAT7		0x0084
 #define MMC1_DAT6		0x0088
 #define MMC1_DAT5		0x008c
