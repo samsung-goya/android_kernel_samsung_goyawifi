@@ -19,6 +19,7 @@ enum {
 	CHIP_PM800,
 	CHIP_PM805,
 	CHIP_PM860,
+	CHIP_PM822,
 	CHIP_MAX,
 };
 
@@ -71,6 +72,8 @@ enum {
 
 /* Wakeup Registers */
 #define PM800_WAKEUP1			(0x0D)
+#define PM800_WAKEUP1_SW_PDOWN		BIT(5)
+#define PM800_WAKEUP1_PWR_HOLD		BIT(7)
 
 #define PM800_WAKEUP2			(0x0E)
 #define PM800_WAKEUP2_INV_INT		BIT(0)
@@ -120,6 +123,16 @@ enum {
 #define PM800_RTC_MISC3			(0xE3)
 #define PM800_RTC_MISC4			(0xE4)
 #define PM800_RTC_MISC5			(0xE7)
+#define PM822_OSC_CTRL4			(0x53)
+#define PM822_GENERAL_USE_REG		(0xEF)
+#define PM822_REBOOT_DN_MASK		(0x1F)
+#define PM822_SHUTDOWN_MASK		(0xE0)
+#define PM822_REBOOT_RECOVERY		(0x06)
+#define PM822_BOOT_BY_HW_RESET		(0x07)
+#define PM822_BOOT_BY_INTENDED_RESET	(0x08)
+#define PM822_BOOT_BY_RECOVERY_DONE	(0x0C)
+#define PM822_REBOOT_DOWNLOAD		(0x1E)
+#define PM822_SHUTDOWN_BY_POWEROFF	(5 << 5)
 /* bit definitions of RTC Register 1 (0xD0) */
 #define PM800_ALARM1_EN			BIT(0)
 #define PM800_ALARM_WAKEUP		BIT(4)
@@ -301,6 +314,7 @@ struct pm80x_chip {
 	int irq_mode;
 	unsigned long wu_flag;
 	spinlock_t lock;
+	struct notifier_block reboot_nb;
 };
 
 struct pm80x_platform_data {

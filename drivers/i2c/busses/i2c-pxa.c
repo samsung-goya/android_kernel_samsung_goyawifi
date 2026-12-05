@@ -441,7 +441,10 @@ static int i2c_pxa_wait_bus_not_busy(struct pxa_i2c *i2c)
 		if (!timeout--)
 			break;
 
-		msleep(2);
+		if (irqs_disabled())
+			udelay(2000);
+		else
+			msleep(2);
 		show_state(i2c);
 	}
 
@@ -1161,8 +1164,12 @@ static u32 i2c_pxa_functionality(struct i2c_adapter *adap)
 		I2C_FUNC_PROTOCOL_MANGLING | I2C_FUNC_NOSTART;
 }
 
+static int i2c_pxa_pio_xfer(struct i2c_adapter *adap,
+			    struct i2c_msg msgs[], int num);
+
 static const struct i2c_algorithm i2c_pxa_algorithm = {
 	.xfer = i2c_pxa_xfer,
+	.xfer_atomic = i2c_pxa_pio_xfer,
 	.functionality = i2c_pxa_functionality,
 #ifdef CONFIG_I2C_PXA_SLAVE
 	.reg_slave = i2c_pxa_slave_reg,

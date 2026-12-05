@@ -241,6 +241,15 @@
 
 &twsi2 {
 	status = "okay";
+
+	pmic: pmic@30 {
+		compatible = "marvell,88pm822";
+		reg = <0x30>;
+		interrupts = <GIC_SPI 4 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		system-power-controller;
+	};
 };
 
 &rtc {
