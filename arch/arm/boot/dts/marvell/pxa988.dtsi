@@ -231,6 +231,26 @@
 				#clock-cells = <1>;
 			};
 
+			usbphy: phy@7000 {
+				compatible = "marvell,pxa988-usb-phy";
+				reg = <0x7000 0x200>;
+				clocks = <&apmu PXA988_CLK_USB>;
+				#phy-cells = <0>;
+				status = "disabled";
+			};
+
+			usb: usb@8000 {
+				compatible = "marvell,pxa988-usb", "chipidea,usb2";
+				reg = <0x8000 0x200>;
+				interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&apmu PXA988_CLK_USB>;
+				phys = <&usbphy>;
+				phy-names = "usb-phy";
+				phy_mode = "utmi";
+				dr_mode = "peripheral";
+				status = "disabled";
+			};
+
 			sdh0: mmc@80000 {
 				compatible = "mrvl,pxav3-mmc";
 				reg = <0x80000 0x120>;
