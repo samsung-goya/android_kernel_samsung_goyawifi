@@ -151,6 +151,15 @@
 		i2c-gpio,delay-us = <5>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+
+		muic: muic@14 {
+			compatible = "richtek,rt8973a-muic";
+			reg = <0x14>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&muic_irq_pins>;
+			interrupt-parent = <&gpio>;
+			interrupts = <93 IRQ_TYPE_EDGE_FALLING>;
+		};
 	};
 
 	reg_lcd_3v3: regulator-lcd-3v3 {
@@ -272,6 +281,13 @@
 			GPIO50 AF0
 		>;
 		MFP_PULL_FLOAT;
+	};
+
+	muic_irq_pins: muic-irq-pins {
+		pinctrl-single,pins = <
+			GPIO93 AF0
+		>;
+		MFP_DEFAULT;
 	};
 
 	lcd_pwr_pins: lcd-pwr-pins {
@@ -567,5 +583,15 @@
 	mmc-ddr-1_8v;
 	mrvl,clk-delay-cycles = <15>;
 	max-frequency = <52000000>;
+	status = "okay";
+};
+
+&usbphy {
+	phy-supply = <&ldo8>;
+	status = "okay";
+};
+
+&usb {
+	extcon = <&muic>, <&muic>;
 	status = "okay";
 };
