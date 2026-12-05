@@ -19,6 +19,8 @@
 		i2c5 = &i2c_sensors;
 		i2c6 = &i2c_charger;
 		i2c7 = &i2c_muic;
+		rtc0 = &pmic_rtc;
+		rtc1 = &rtc;
 	};
 
 	chosen {
@@ -473,6 +475,20 @@
 			voutsw: voutsw {
 				regulator-name = "v_buck2_sw";
 			};
+		};
+
+		onkey {
+			compatible = "marvell,88pm80x-onkey";
+		};
+
+		pmic_rtc: rtc {
+			compatible = "marvell,88pm80x-rtc";
+		};
+
+		pmic_gpadc: gpadc {
+			compatible = "marvell,88pm822-gpadc";
+			#io-channel-cells = <1>;
+			marvell,gpadc2-bias-ua = <31>;
 		};
 	};
 };

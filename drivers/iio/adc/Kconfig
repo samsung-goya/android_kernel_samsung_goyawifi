@@ -6,6 +6,18 @@
 
 menu "Analog to digital converters"
 
+config 88PM822_GPADC
+	tristate "Marvell 88PM822 GPADC driver"
+	depends on MFD_88PM800
+	default MFD_88PM800
+	help
+	  Say Y here to enable support for the GPADC (General Purpose ADC)
+	  found on the Marvell 88PM822 PMIC. It exposes VBAT, VSYS, VBBAT,
+	  and GPADC0-GPADC4 channels through the IIO subsystem.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called 88pm822-gpadc.
+
 config IIO_ADC_HELPER
 	tristate
 

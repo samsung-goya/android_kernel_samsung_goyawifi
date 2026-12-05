@@ -13,6 +13,7 @@
 #include <linux/regmap.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/88pm80x.h>
+#include <linux/of.h>
 #include <linux/rtc.h>
 
 #define PM800_RTC_COUNTER1		(0xD1)
@@ -283,8 +284,8 @@ static int pm80x_rtc_probe(struct platform_device *pdev)
 	if (IS_ERR(info->rtc_dev))
 		return PTR_ERR(info->rtc_dev);
 
-	ret = pm80x_request_irq(chip, info->irq, rtc_update_handler,
-				IRQF_ONESHOT, "rtc", info);
+	ret = request_threaded_irq(info->irq, NULL, rtc_update_handler,
+				   IRQF_ONESHOT, "rtc", info);
 	if (ret < 0) {
 		dev_err(chip->dev, "Failed to request IRQ: #%d: %d\n",
 			info->irq, ret);
@@ -312,7 +313,7 @@ static int pm80x_rtc_probe(struct platform_device *pdev)
 
 	return 0;
 out_rtc:
-	pm80x_free_irq(chip, info->irq, info);
+	free_irq(info->irq, info);
 out:
 	return ret;
 }
@@ -320,12 +321,19 @@ out:
 static void pm80x_rtc_remove(struct platform_device *pdev)
 {
 	struct pm80x_rtc_info *info = platform_get_drvdata(pdev);
-	pm80x_free_irq(info->chip, info->irq, info);
+	free_irq(info->irq, info);
 }
+
+static const struct of_device_id pm80x_rtc_of_match[] = {
+	{ .compatible = "marvell,88pm80x-rtc" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, pm80x_rtc_of_match);
 
 static struct platform_driver pm80x_rtc_driver = {
 	.driver = {
 		   .name = "88pm80x-rtc",
+		   .of_match_table = pm80x_rtc_of_match,
 		   .pm = &pm80x_rtc_pm_ops,
 		   },
 	.probe = pm80x_rtc_probe,

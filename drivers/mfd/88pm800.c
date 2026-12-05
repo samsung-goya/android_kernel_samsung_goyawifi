@@ -330,8 +330,8 @@ static int device_onkey_init(struct pm80x_chip *chip,
 	int ret;
 
 	ret = mfd_add_devices(chip->dev, 0, &onkey_devs[0],
-			      ARRAY_SIZE(onkey_devs), &onkey_resources[0], 0,
-			      NULL);
+			      ARRAY_SIZE(onkey_devs), NULL, 0,
+			      regmap_irq_get_domain(chip->irq_data));
 	if (ret) {
 		dev_err(chip->dev, "Failed to add onkey subdev\n");
 		return ret;
@@ -351,7 +351,8 @@ static int device_rtc_init(struct pm80x_chip *chip,
 				pdata->rtc ? sizeof(struct pm80x_rtc_pdata) : 0;
 	}
 	ret = mfd_add_devices(chip->dev, 0, &rtc_devs[0],
-			      ARRAY_SIZE(rtc_devs), NULL, 0, NULL);
+			      ARRAY_SIZE(rtc_devs), NULL, 0,
+			      regmap_irq_get_domain(chip->irq_data));
 	if (ret) {
 		dev_err(chip->dev, "Failed to add rtc subdev\n");
 		return ret;

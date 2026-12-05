@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/input.h>
 #include <linux/mfd/88pm80x.h>
+#include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 
@@ -90,8 +91,8 @@ static int pm80x_onkey_probe(struct platform_device *pdev)
 	info->idev->evbit[0] = BIT_MASK(EV_KEY);
 	__set_bit(KEY_POWER, info->idev->keybit);
 
-	err = pm80x_request_irq(info->pm80x, info->irq, pm80x_onkey_handler,
-					    IRQF_ONESHOT, "onkey", info);
+	err = request_threaded_irq(info->irq, NULL, pm80x_onkey_handler,
+				   IRQF_ONESHOT, "onkey", info);
 	if (err < 0) {
 		dev_err(&pdev->dev, "Failed to request IRQ: #%d: %d\n",
 			info->irq, err);
@@ -118,7 +119,7 @@ static int pm80x_onkey_probe(struct platform_device *pdev)
 	return 0;
 
 out_irq:
-	pm80x_free_irq(info->pm80x, info->irq, info);
+	free_irq(info->irq, info);
 out_reg:
 	input_free_device(info->idev);
 out:
@@ -130,14 +131,21 @@ static void pm80x_onkey_remove(struct platform_device *pdev)
 {
 	struct pm80x_onkey_info *info = platform_get_drvdata(pdev);
 
-	pm80x_free_irq(info->pm80x, info->irq, info);
+	free_irq(info->irq, info);
 	input_unregister_device(info->idev);
 	kfree(info);
 }
 
+static const struct of_device_id pm80x_onkey_of_match[] = {
+	{ .compatible = "marvell,88pm80x-onkey" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, pm80x_onkey_of_match);
+
 static struct platform_driver pm80x_onkey_driver = {
 	.driver = {
 		   .name = "88pm80x-onkey",
+		   .of_match_table = pm80x_onkey_of_match,
 		   .pm = &pm80x_onkey_pm_ops,
 		   },
 	.probe = pm80x_onkey_probe,
