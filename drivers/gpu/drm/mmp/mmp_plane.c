@@ -231,6 +231,7 @@ static const struct drm_plane_helper_funcs mmp_plane_helper_funcs = {
 	.atomic_check = mmp_plane_atomic_check,
 	.atomic_update = mmp_plane_atomic_update,
 	.atomic_disable = mmp_plane_atomic_disable,
+	.get_scanout_buffer = drm_fb_dma_get_scanout_buffer,
 };
 
 static const struct drm_plane_funcs mmp_plane_funcs = {
