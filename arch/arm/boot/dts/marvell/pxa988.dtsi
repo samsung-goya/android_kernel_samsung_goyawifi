@@ -5,6 +5,7 @@
 
 #include <dt-bindings/clock/marvell,pxa988.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/power/marvell,pxa988-power.h>
 
 / {
 	#address-cells = <1>;
@@ -41,6 +42,16 @@
 			#interrupt-cells = <3>;
 			reg = <0xd1dff000 0x1000>,
 			      <0xd1dfe100 0x100>;
+		};
+
+		gpu: gpu@c0400000 {
+			compatible = "vivante,gc";
+			reg = <0xc0400000 0x2000>;
+			interrupts = <GIC_SPI 8 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&apmu PXA988_CLK_GC>,
+				 <&apmu PXA988_CLK_GC_ACLK>;
+			clock-names = "core", "bus";
+			power-domains = <&apmu PXA988_POWER_DOMAIN_GPU>;
 		};
 
 		scu: scu@d1dfe000 {
