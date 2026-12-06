@@ -44,6 +44,7 @@ struct mmp_dsi {
 	unsigned long bitclk_hz;
 	struct drm_display_mode mode;
 	bool attached;
+	bool boot_active;
 };
 
 static inline struct mmp_dsi *host_to_mmp_dsi(struct mipi_dsi_host *host)
@@ -600,6 +601,9 @@ static void mmp_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 		return;
 	}
 
+	if (dsi->boot_active)
+		return;
+
 	mmp_dsi_reset(dsi, true);
 	usleep_range(1000, 1500);
 
@@ -616,6 +620,11 @@ static void mmp_dsi_bridge_atomic_enable(struct drm_bridge *bridge,
 					 struct drm_atomic_commit *state)
 {
 	struct mmp_dsi *dsi = bridge_to_mmp_dsi(bridge);
+
+	if (dsi->boot_active) {
+		dsi->boot_active = false;
+		return;
+	}
 
 	/* Put all lanes into LP-11 stop state before starting HS video */
 	mmp_dsi_lanes_enable(dsi, false);
@@ -685,6 +694,11 @@ static int mmp_dsi_probe(struct platform_device *pdev)
 
 	dsi->host.dev = dev;
 	dsi->host.ops = &mmp_dsi_host_ops;
+
+	if ((readl_relaxed(dsi->regs + DSI_CTRL_0) &
+	     (DSI_CTRL_0_LCD1_EN | DSI_CTRL_0_LCD1_TX_EN)) ==
+	    (DSI_CTRL_0_LCD1_EN | DSI_CTRL_0_LCD1_TX_EN))
+		dsi->boot_active = true;
 
 	dsi->bridge.of_node = dev->of_node;
 	dsi->bridge.type = DRM_MODE_CONNECTOR_DSI;

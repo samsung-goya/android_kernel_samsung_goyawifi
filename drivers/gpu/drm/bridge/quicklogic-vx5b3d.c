@@ -65,6 +65,7 @@ struct vx5b3d {
 
 	struct mutex lock; /* serializes CSR I2C/DSI transactions */
 	ktime_t last_pwm_update;
+	bool boot_active;
 	bool bridge_enabled;
 	bool pwm_enabled;
 	u32 pwm_duty;
@@ -501,6 +502,11 @@ static void vx5b3d_atomic_pre_enable(struct drm_bridge *bridge,
 
 	usleep_range(10000, 12000);
 
+	if (ctx->boot_active) {
+		ctx->bridge_enabled = true;
+		return;
+	}
+
 	if (ctx->reset_gpio) {
 		gpiod_direction_output(ctx->reset_gpio, 1);
 		usleep_range(20, 40);
@@ -529,6 +535,11 @@ static void vx5b3d_atomic_enable(struct drm_bridge *bridge,
 				 struct drm_atomic_commit *state)
 {
 	struct vx5b3d *ctx = bridge_to_vx5b3d(bridge);
+
+	if (ctx->boot_active) {
+		ctx->boot_active = false;
+		return;
+	}
 
 	mutex_lock(&ctx->lock);
 	vx5b3d_i2c_write32_locked(ctx, VX5B3D_REG_PWM_PERIOD,
@@ -747,9 +758,16 @@ static int vx5b3d_probe(struct i2c_client *client)
 				     "failed to get reset GPIO\n");
 
 	if (!vx5b3d_i2c_read32(ctx, VX5B3D_REG_PLL_CTRL0, &pll0) &&
-	    !vx5b3d_i2c_read32(ctx, VX5B3D_REG_PWM_PERIOD, &pwm_period))
-		dev_info(dev, "QuickLogic VX5B3D detected (pll0=0x%08x pwm_period=%u)\n",
-			 pll0, pwm_period);
+	    !vx5b3d_i2c_read32(ctx, VX5B3D_REG_PWM_PERIOD, &pwm_period)) {
+		u32 lvds_tx = 0;
+
+		if (!vx5b3d_i2c_read32(ctx, VX5B3D_REG_LVDS_TX_CTRL, &lvds_tx) &&
+		    pll0 != 0 && lvds_tx == VX5B3D_LVDS_TX_ENABLE)
+			ctx->boot_active = true;
+		dev_info(dev, "QuickLogic VX5B3D detected (pll0=0x%08x pwm_period=%u%s)\n",
+			 pll0, pwm_period,
+			 ctx->boot_active ? " handoff" : "");
+	}
 
 	ret = vx5b3d_pwm_init(ctx);
 	if (ret)
