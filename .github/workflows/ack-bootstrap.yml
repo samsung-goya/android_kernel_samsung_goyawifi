@@ -53,7 +53,7 @@ jobs:
           mapfile -t COMMITS < <(git rev-list --reverse --first-parent HEAD)
           TOTAL=${#COMMITS[@]}
           echo "Total first-parent commits: $TOTAL"
-          STEP=75000
+          STEP=3000
           for ((i=STEP; i<TOTAL; i+=STEP)); do
             SHA=${COMMITS[$i]}
             echo "Pushing chunk $i/$TOTAL ($SHA)..."
