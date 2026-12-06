@@ -119,6 +119,54 @@ static void hex_str(char *out, uint32_t value)
 	*out = '\0';
 }
 
+static uint32_t parse_u32(const char **pp)
+{
+	const char *p = *pp;
+	uint32_t val = 0;
+
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+		p += 2;
+		while (*p) {
+			if (*p >= '0' && *p <= '9')
+				val = (val << 4) | (*p - '0');
+			else if (*p >= 'a' && *p <= 'f')
+				val = (val << 4) | (*p - 'a' + 10);
+			else if (*p >= 'A' && *p <= 'F')
+				val = (val << 4) | (*p - 'A' + 10);
+			else
+				break;
+			p++;
+		}
+	} else {
+		while (*p >= '0' && *p <= '9')
+			val = val * 10 + (*p++ - '0');
+	}
+
+	if (*p == 'k' || *p == 'K') {
+		val <<= 10;
+		p++;
+	} else if (*p == 'm' || *p == 'M') {
+		val <<= 20;
+		p++;
+	}
+
+	*pp = p;
+	return val;
+}
+
+static void relocate_initrd(void *fdt, uint32_t start, uint32_t size,
+			    uint32_t reloc_addr)
+{
+	if (!size)
+		return;
+	if (start < reloc_addr) {
+		memcpy((void *)reloc_addr, (const void *)start, size);
+		start = reloc_addr;
+	}
+	setprop_cell(fdt, "/chosen", "linux,initrd-start", start);
+	setprop_cell(fdt, "/chosen", "linux,initrd-end", start + size);
+}
+
 /*
  * Convert and fold provided ATAGs into the provided FDT.
  *
@@ -135,6 +183,9 @@ int atags_to_fdt(void *atag_list, void *fdt, int total_space)
 	__be32 mem_reg_property[2 * 2 * NR_BANKS];
 	int memcount = 0;
 	int ret, memsize;
+	const __be32 *reloc_prop;
+	uint32_t reloc_addr = 0;
+	bool has_reloc = false;
 
 	/* make sure we've got an aligned pointer */
 	if ((u32)atag_list & 0x3)
@@ -155,8 +206,36 @@ int atags_to_fdt(void *atag_list, void *fdt, int total_space)
 	if (ret < 0)
 		return ret;
 
+	reloc_prop = getprop(fdt, "/chosen", "linux,initrd-relocate-addr", &ret);
+	if (reloc_prop && ret == sizeof(*reloc_prop)) {
+		reloc_addr = fdt32_to_cpu(*reloc_prop);
+		has_reloc = true;
+	}
+
 	for_each_tag(atag, atag_list) {
 		if (atag->hdr.tag == ATAG_CMDLINE) {
+			if (has_reloc) {
+				const char *p = atag->u.cmdline.cmdline;
+
+				while (*p) {
+					if ((p == atag->u.cmdline.cmdline ||
+					     p[-1] == ' ') &&
+					    memcmp(p, "initrd=", 7) == 0) {
+						const char *q = p + 7;
+						uint32_t start = parse_u32(&q);
+
+						if (*q == ',') {
+							q++;
+							relocate_initrd(fdt, start,
+									parse_u32(&q),
+									reloc_addr);
+						}
+						break;
+					}
+					p++;
+				}
+				continue;
+			}
 			/* Append the ATAGS command line to the device tree
 			 * command line.
 			 * NB: This means that if the same parameter is set in
@@ -193,14 +272,25 @@ int atags_to_fdt(void *atag_list, void *fdt, int total_space)
 					cpu_to_fdt32(atag->u.mem.size);
 			}
 
-		} else if (atag->hdr.tag == ATAG_INITRD2) {
+		} else if (atag->hdr.tag == ATAG_INITRD2 ||
+			   atag->hdr.tag == ATAG_INITRD) {
 			uint32_t initrd_start, initrd_size;
 			initrd_start = atag->u.initrd.start;
 			initrd_size = atag->u.initrd.size;
-			setprop_cell(fdt, "/chosen", "linux,initrd-start",
-					initrd_start);
-			setprop_cell(fdt, "/chosen", "linux,initrd-end",
-					initrd_start + initrd_size);
+			if (has_reloc) {
+				if (atag->hdr.tag == ATAG_INITRD &&
+				    initrd_start >= 0xc0000000U)
+					initrd_start -= 0xc0000000U;
+				relocate_initrd(fdt, initrd_start, initrd_size,
+						reloc_addr);
+			} else {
+				setprop_cell(fdt, "/chosen",
+					     "linux,initrd-start",
+					     initrd_start);
+				setprop_cell(fdt, "/chosen",
+					     "linux,initrd-end",
+					     initrd_start + initrd_size);
+			}
 		} else if (atag->hdr.tag == ATAG_SERIAL) {
 			char serno[16+2];
 			hex_str(serno, atag->u.serialnr.high);

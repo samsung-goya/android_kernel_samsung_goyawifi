@@ -27,6 +27,8 @@
 
 	chosen {
 		bootargs = "console=tty0 fbcon=font:TER16x32 ignore_loglevel";
+		/* Relocate S-Boot's low initrd above 0x10000000 PHYS_OFFSET. */
+		linux,initrd-relocate-addr = <0x18000000>;
 	};
 
 	memory@0 {
