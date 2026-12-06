@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/media-bus-format.h>
 #include <linux/module.h>
@@ -63,6 +64,7 @@ struct vx5b3d {
 	struct gpio_desc *reset_gpio;
 
 	struct mutex lock; /* serializes CSR I2C/DSI transactions */
+	ktime_t last_pwm_update;
 	bool bridge_enabled;
 	bool pwm_enabled;
 	u32 pwm_duty;
@@ -318,6 +320,17 @@ static int vx5b3d_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 	}
 
 	mutex_lock(&ctx->lock);
+	if (ctx->last_pwm_update) {
+		s64 elapsed_us = ktime_us_delta(ktime_get(),
+						ctx->last_pwm_update);
+
+		if (elapsed_us >= 0 && elapsed_us < 17000) {
+			unsigned long wait_us = 17000 - elapsed_us;
+
+			usleep_range(wait_us, wait_us + 1000);
+		}
+	}
+
 	if (state->enabled && duty > 0) {
 		if (!ctx->pwm_enabled) {
 			ret |= vx5b3d_i2c_write32_locked(ctx,
@@ -348,7 +361,10 @@ static int vx5b3d_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 		ctx->pwm_enabled = false;
 	}
 	ctx->pwm_duty = duty;
+	ctx->last_pwm_update = ktime_get();
 	mutex_unlock(&ctx->lock);
+	if (ret)
+		dev_err_ratelimited(ctx->dev, "pwm_apply failed: %d\n", ret);
 
 	return ret;
 }
