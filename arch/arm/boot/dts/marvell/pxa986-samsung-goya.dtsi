@@ -207,6 +207,46 @@
 		gpio = <&gpio 80 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 	};
+
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pinctrl-names = "default";
+		pinctrl-0 = <&backlight_en_pins>;
+		pwms = <&vx5b3d 0 158730>;
+		enable-gpios = <&gpio 12 GPIO_ACTIVE_HIGH>;
+		brightness-levels = <0 2040>;
+		num-interpolated-steps = <1020>;
+		default-brightness-level = <600>;
+	};
+
+	panel: panel {
+		compatible = "panel-lvds";
+		data-mapping = "vesa-24";
+		width-mm = <154>;
+		height-mm = <90>;
+		power-supply = <&reg_lcd_3v3>;
+		backlight = <&backlight>;
+
+		panel-timing {
+			clock-frequency = <48050000>;
+			hactive = <1024>;
+			vactive = <600>;
+			hfront-porch = <123>;
+			hback-porch = <100>;
+			hsync-len = <120>;
+			vfront-porch = <13>;
+			vback-porch = <10>;
+			vsync-len = <10>;
+			hsync-active = <1>;
+			vsync-active = <1>;
+		};
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&vx5b3d_out>;
+			};
+		};
+	};
 };
 
 &pmx {
@@ -311,6 +351,20 @@
 		MFP_DEFAULT;
 	};
 
+	vx5b3d_rst_pins: vx5b3d-rst-pins {
+		pinctrl-single,pins = <
+			GPIO20 AF0
+		>;
+		MFP_DEFAULT;
+	};
+
+	backlight_en_pins: backlight-en-pins {
+		pinctrl-single,pins = <
+			GPIO12 AF0
+		>;
+		MFP_DEFAULT;
+	};
+
 	cam_io_pwr_pins: cam-io-pwr-pins {
 		pinctrl-single,pins = <
 			GPIO79 AF0
@@ -399,6 +453,33 @@
 		touchscreen-swapped-x-y;
 		zinitix,mode = <2>;
 		linux,keycodes = <KEY_RESERVED KEY_MENU KEY_BACK KEY_RESERVED>;
+	};
+
+	vx5b3d: bridge@64 {
+		compatible = "quicklogic,vx5b3d";
+		reg = <0x64>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&vx5b3d_rst_pins>;
+		#pwm-cells = <2>;
+		clocks = <&mpmu PXA988_CLK_VCXO_OUT>;
+		clock-names = "vcxo";
+		vdd12-supply = <&ldo12>;
+		vdd18-supply = <&ldo9>;
+		vdd33-supply = <&reg_lvds_3v3>;
+		reset-gpios = <&gpio 20 GPIO_ACTIVE_LOW>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@1 {
+				reg = <1>;
+
+				vx5b3d_out: endpoint {
+					remote-endpoint = <&panel_in>;
+				};
+			};
+		};
 	};
 };
 
