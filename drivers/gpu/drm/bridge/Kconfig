@@ -451,6 +451,16 @@ config DRM_TI_TDP158
 	help
 	  Texas Instruments TDP158 HDMI/TMDS Bridge driver
 
+config DRM_QUICKLOGIC_VX5B3D
+	tristate "QuickLogic VX5B3D MIPI-DSI to LVDS bridge"
+	depends on OF && I2C
+	select DRM_KMS_HELPER
+	select DRM_PANEL
+	select DRM_MIPI_DSI
+	help
+	  QuickLogic VX5B3D MIPI-DSI to LVDS bridge and integrated PWM
+	  controller driver.
+
 config DRM_TI_TFP410
 	tristate "TI TFP410 DVI/HDMI bridge"
 	depends on OF
