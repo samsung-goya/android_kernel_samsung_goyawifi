@@ -26,28 +26,7 @@
 	};
 
 	chosen {
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges;
-
 		bootargs = "console=tty0 fbcon=font:TER16x32 ignore_loglevel";
-
-		framebuffer0: framebuffer@17000000 {
-			compatible = "simple-framebuffer";
-			memory-region = <&fb_mem>;
-			width = <1024>;
-			height = <600>;
-			stride = <4096>;
-			format = "x8r8g8b8";
-			clocks = <&apmu PXA988_CLK_DISP_AXI>,
-				 <&apmu PXA988_CLK_DISP1>,
-				 <&apmu PXA988_CLK_DSI_PHY_SLOW>,
-				 <&mpmu PXA988_CLK_VCXO_OUT>;
-			lcd-supply = <&reg_lcd_3v3>;
-			lvds-supply = <&reg_lvds_3v3>;
-			lvds1v8-supply = <&ldo9>;
-			lvds1v2-supply = <&ldo12>;
-		};
 	};
 
 	memory@0 {
@@ -89,6 +68,14 @@
 		fb_mem: framebuffer@17000000 {
 			reg = <0x17000000 0x00800000>;
 			no-map;
+		};
+
+		disp_cma: disp-cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0x02000000>;
+			alignment = <0x00400000>;
+			alloc-ranges = <0x18000000 0x10000000>;
 		};
 	};
 
@@ -472,6 +459,14 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
+			port@0 {
+				reg = <0>;
+
+				vx5b3d_in: endpoint {
+					remote-endpoint = <&dsi_out>;
+				};
+			};
+
 			port@1 {
 				reg = <1>;
 
@@ -597,6 +592,7 @@
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
 				regulator-boot-on;
+				regulator-always-on;
 			};
 
 			ldo10: ldo10 {
@@ -699,4 +695,17 @@
 &usb {
 	extcon = <&muic>, <&muic>;
 	status = "okay";
+};
+
+&lcd {
+	memory-region = <&disp_cma>;
+	status = "okay";
+};
+
+&dsi {
+	status = "okay";
+};
+
+&dsi_out {
+	remote-endpoint = <&vx5b3d_in>;
 };

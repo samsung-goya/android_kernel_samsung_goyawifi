@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_MMP
+	tristate "DRM Support for Marvell MMP/PXA Display Controller"
+	depends on DRM && OF && COMMON_CLK
+	depends on ARCH_MMP || COMPILE_TEST
+	select DRM_BRIDGE
+	select DRM_BRIDGE_CONNECTOR
+	select DRM_CLIENT_SELECTION
+	select DRM_DISPLAY_HELPER
+	select DRM_GEM_DMA_HELPER
+	select DRM_KMS_HELPER
+	select DRM_MIPI_DSI
+	select VIDEOMODE_HELPERS
+	help
+	  Choose this option if you have a Marvell MMP/PXA SoC (such as
+	  PXA988/PXA986, PXA1088) with the integrated MMP Display Controller
+	  and MIPI DSI host.
+
+	  If M is selected the module will be called mmp-drm.
