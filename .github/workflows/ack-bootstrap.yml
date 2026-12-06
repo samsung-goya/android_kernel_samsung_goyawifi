@@ -1,0 +1,73 @@
+name: Bootstrap ACK android18-7.3
+
+on:
+  push:
+    branches:
+      - ci
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check if ack-linux-7.3 already exists
+        id: check
+        run: |
+          if git ls-remote --exit-code --heads "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" ack-linux-7.3; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "ack-linux-7.3 already exists on origin; skipping bootstrap."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free runner disk space
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Export Goya commits from linux-7.3.y
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          mkdir -p /tmp/src /tmp/patches
+          git -C /tmp/src init
+          git -C /tmp/src remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git -C /tmp/src fetch --depth=100 origin linux-7.3.y tag v7.3.7-base
+          git -C /tmp/src format-patch -o /tmp/patches v7.3.7-base..FETCH_HEAD
+          ls -1 /tmp/patches | wc -l
+
+      - name: Clone ACK android18-7.3
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          git clone --single-branch --branch android18-7.3 https://android.googlesource.com/kernel/common /tmp/ack
+
+      - name: Chunk-push android18-7.3 to origin
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          cd /tmp/ack
+          git remote rename origin upstream
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          mapfile -t COMMITS < <(git rev-list --reverse --first-parent HEAD)
+          TOTAL=${#COMMITS[@]}
+          echo "Total first-parent commits: $TOTAL"
+          STEP=75000
+          for ((i=STEP; i<TOTAL; i+=STEP)); do
+            SHA=${COMMITS[$i]}
+            echo "Pushing chunk $i/$TOTAL ($SHA)..."
+            git push origin "$SHA:refs/heads/android18-7.3"
+          done
+          echo "Pushing final android18-7.3 HEAD..."
+          git push origin HEAD:refs/heads/android18-7.3
+
+      - name: Replay Goya commits onto ack-linux-7.3 and push
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          cd /tmp/ack
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b ack-linux-7.3
+          git am /tmp/patches/*.patch
+          git push -u origin ack-linux-7.3
