@@ -131,24 +131,32 @@ static int vx5b3d_i2c_read32_locked(struct vx5b3d *ctx, u16 reg, u32 *val)
 		VX5B3D_VENDOR_ID_2,
 	};
 	u8 rx[4];
+	struct i2c_msg msgs[3] = {
+		{
+			.addr = ctx->client->addr,
+			.flags = 0,
+			.len = sizeof(offset_buf),
+			.buf = offset_buf,
+		},
+		{
+			.addr = ctx->client->addr,
+			.flags = 0,
+			.len = sizeof(read_req),
+			.buf = read_req,
+		},
+		{
+			.addr = ctx->client->addr,
+			.flags = I2C_M_RD,
+			.len = sizeof(rx),
+			.buf = rx,
+		},
+	};
 	int ret;
 
-	ret = i2c_master_send(ctx->client, offset_buf, sizeof(offset_buf));
+	ret = i2c_transfer(ctx->client->adapter, msgs, ARRAY_SIZE(msgs));
 	if (ret < 0)
 		return ret;
-	if (ret != sizeof(offset_buf))
-		return -EIO;
-
-	ret = i2c_master_send(ctx->client, read_req, sizeof(read_req));
-	if (ret < 0)
-		return ret;
-	if (ret != sizeof(read_req))
-		return -EIO;
-
-	ret = i2c_master_recv(ctx->client, rx, sizeof(rx));
-	if (ret < 0)
-		return ret;
-	if (ret != sizeof(rx))
+	if (ret != ARRAY_SIZE(msgs))
 		return -EIO;
 
 	*val = rx[0] | (rx[1] << 8) | (rx[2] << 16) | ((u32)rx[3] << 24);
@@ -310,23 +318,36 @@ static int vx5b3d_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 	}
 
 	mutex_lock(&ctx->lock);
-	ctx->pwm_duty = duty;
-	ctx->pwm_enabled = state->enabled && duty > 0;
-
-	if (ctx->pwm_enabled) {
-		ret |= vx5b3d_i2c_write32_locked(ctx, VX5B3D_REG_PWM_PERIOD,
-						 VX5B3D_PWM_PERIOD_VAL);
-		ret |= vx5b3d_i2c_write32_locked(ctx, VX5B3D_REG_PWM_OUT_EN,
-						 VX5B3D_PWM_OUT_EN_VAL);
-		ret |= vx5b3d_i2c_write32_locked(ctx, VX5B3D_REG_PWM_DUTY,
-						 duty);
-		ret |= vx5b3d_i2c_write32_locked(ctx, VX5B3D_REG_PWM_CTRL,
-						 VX5B3D_PWM_CTRL_ENABLE);
+	if (state->enabled && duty > 0) {
+		if (!ctx->pwm_enabled) {
+			ret |= vx5b3d_i2c_write32_locked(ctx,
+							 VX5B3D_REG_PWM_PERIOD,
+							 VX5B3D_PWM_PERIOD_VAL);
+			ret |= vx5b3d_i2c_write32_locked(ctx,
+							 VX5B3D_REG_PWM_OUT_EN,
+							 VX5B3D_PWM_OUT_EN_VAL);
+		}
+		if (!ctx->pwm_enabled || ctx->pwm_duty != duty)
+			ret |= vx5b3d_i2c_write32_locked(ctx,
+							 VX5B3D_REG_PWM_DUTY,
+							 duty);
+		if (!ctx->pwm_enabled)
+			ret |= vx5b3d_i2c_write32_locked(ctx,
+							 VX5B3D_REG_PWM_CTRL,
+							 VX5B3D_PWM_CTRL_ENABLE);
+		ctx->pwm_enabled = true;
 	} else {
-		ret |= vx5b3d_i2c_write32_locked(ctx, VX5B3D_REG_PWM_DUTY, 0);
-		ret |= vx5b3d_i2c_write32_locked(ctx, VX5B3D_REG_PWM_CTRL,
-						 VX5B3D_PWM_CTRL_DISABLE);
+		if (ctx->pwm_enabled || ctx->pwm_duty != 0) {
+			ret |= vx5b3d_i2c_write32_locked(ctx,
+							 VX5B3D_REG_PWM_DUTY,
+							 0);
+			ret |= vx5b3d_i2c_write32_locked(ctx,
+							 VX5B3D_REG_PWM_CTRL,
+							 VX5B3D_PWM_CTRL_DISABLE);
+		}
+		ctx->pwm_enabled = false;
 	}
+	ctx->pwm_duty = duty;
 	mutex_unlock(&ctx->lock);
 
 	return ret;
