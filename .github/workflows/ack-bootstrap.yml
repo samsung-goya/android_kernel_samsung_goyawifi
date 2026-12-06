@@ -35,8 +35,8 @@ jobs:
           mkdir -p /tmp/src /tmp/patches
           git -C /tmp/src init
           git -C /tmp/src remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          git -C /tmp/src fetch --depth=100 origin linux-7.3.y tag v7.3.7-base
-          git -C /tmp/src format-patch -o /tmp/patches v7.3.7-base..FETCH_HEAD
+          git -C /tmp/src fetch --depth=100 origin linux-7.3.y
+          git -C /tmp/src format-patch -o /tmp/patches deaa6b6d19495a9fb369ae1952043ea6bc93b515..FETCH_HEAD
           ls -1 /tmp/patches | wc -l
 
       - name: Clone ACK android18-7.3
