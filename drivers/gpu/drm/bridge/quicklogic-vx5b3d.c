@@ -178,6 +178,9 @@ static int vx5b3d_i2c_read32(struct vx5b3d *ctx, u16 reg, u32 *val)
 
 static int vx5b3d_csr_write32_locked(struct vx5b3d *ctx, u16 reg, u32 val)
 {
+	if (ctx->client)
+		return vx5b3d_i2c_write32_locked(ctx, reg, val);
+
 	if (ctx->dsi) {
 		u8 payload[9] = {
 			VX5B3D_VENDOR_ID_1,
@@ -199,7 +202,7 @@ static int vx5b3d_csr_write32_locked(struct vx5b3d *ctx, u16 reg, u32 val)
 		return 0;
 	}
 
-	return vx5b3d_i2c_write32_locked(ctx, reg, val);
+	return -ENODEV;
 }
 
 static int vx5b3d_program_csrs(struct vx5b3d *ctx)
@@ -502,7 +505,7 @@ static void vx5b3d_atomic_pre_enable(struct drm_bridge *bridge,
 		gpiod_direction_output(ctx->reset_gpio, 1);
 		usleep_range(20, 40);
 		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-		usleep_range(20, 40);
+		msleep(32);
 	}
 
 	ret = vx5b3d_program_csrs(ctx);
@@ -544,6 +547,14 @@ static void vx5b3d_atomic_enable(struct drm_bridge *bridge,
 					  ctx->pwm_duty);
 		vx5b3d_i2c_write32_locked(ctx, VX5B3D_REG_PWM_CTRL,
 					  VX5B3D_PWM_CTRL_ENABLE);
+	}
+	{
+		u32 pll0 = 0, lvds = 0;
+
+		vx5b3d_i2c_read32_locked(ctx, VX5B3D_REG_PLL_CTRL0, &pll0);
+		vx5b3d_i2c_read32_locked(ctx, VX5B3D_REG_LVDS_TX_CTRL, &lvds);
+		dev_dbg(ctx->dev, "VX5B3D enabled (pll0=0x%08x lvds_tx=0x%08x)\n",
+			pll0, lvds);
 	}
 	mutex_unlock(&ctx->lock);
 }
@@ -668,7 +679,7 @@ static int vx5b3d_host_attach(struct vx5b3d *ctx)
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_HSE |
-			  MIPI_DSI_MODE_NO_EOT_PACKET;
+			  MIPI_DSI_MODE_NO_EOT_PACKET | MIPI_DSI_MODE_LPM;
 
 	ret = devm_mipi_dsi_attach(dev, dsi);
 	if (ret)

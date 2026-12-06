@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Marvell MMP/PXA Display Controller CRTC support
+ */
+
+#include <linux/clk.h>
+#include <linux/io.h>
+#include <linux/math64.h>
+
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_crtc_helper.h>
+#include <drm/drm_vblank.h>
+
+#include "mmp_drm.h"
+
+static void mmp_crtc_write_irq_ena(struct mmp_drm *mmp, u32 val)
+{
+	unsigned int retry;
+
+	writel(val, mmp->regs + SPU_IRQ_ENA);
+	for (retry = 0; retry < 1000; retry++) {
+		if (readl_relaxed(mmp->regs + SPU_IRQ_ENA) == val)
+			break;
+		writel(val, mmp->regs + SPU_IRQ_ENA);
+	}
+}
+
+static int mmp_crtc_enable_vblank(struct drm_crtc *crtc)
+{
+	struct mmp_drm *mmp = to_mmp_drm(crtc->dev);
+	u32 val;
+
+	/* Write-0-to-clear pending frame-done status before enabling IRQ */
+	writel(~DUMB_FRAMEDONE_ENA, mmp->regs + SPU_IRQ_ISR);
+
+	val = readl_relaxed(mmp->regs + SPU_IRQ_ENA);
+	val |= DUMB_FRAMEDONE_ENA;
+	mmp_crtc_write_irq_ena(mmp, val);
+
+	return 0;
+}
+
+static void mmp_crtc_disable_vblank(struct drm_crtc *crtc)
+{
+	struct mmp_drm *mmp = to_mmp_drm(crtc->dev);
+	u32 val;
+
+	val = readl_relaxed(mmp->regs + SPU_IRQ_ENA);
+	val &= ~DUMB_FRAMEDONE_ENA;
+	mmp_crtc_write_irq_ena(mmp, val);
+}
+
+irqreturn_t mmp_crtc_irq_handler(int irq, void *data)
+{
+	struct mmp_drm *mmp = data;
+	u32 isr, ena, active;
+	unsigned long flags;
+
+	isr = readl_relaxed(mmp->regs + SPU_IRQ_ISR);
+	ena = readl_relaxed(mmp->regs + SPU_IRQ_ENA);
+	active = isr & ena;
+	if (!active)
+		return IRQ_NONE;
+
+	/* PXA988/MMP LCD ISR is write-0-to-clear */
+	writel(~active, mmp->regs + SPU_IRQ_ISR);
+
+	if (active & DUMB_FRAMEDONE_ENA) {
+		drm_crtc_handle_vblank(&mmp->crtc);
+
+		spin_lock_irqsave(&mmp->drm.event_lock, flags);
+		if (mmp->event) {
+			drm_crtc_send_vblank_event(&mmp->crtc, mmp->event);
+			mmp->event = NULL;
+			drm_crtc_vblank_put(&mmp->crtc);
+		}
+		spin_unlock_irqrestore(&mmp->drm.event_lock, flags);
+	}
+
+	return IRQ_HANDLED;
+}
+
+static void mmp_crtc_configure_sclk(struct mmp_drm *mmp,
+				    const struct drm_display_mode *mode,
+				    unsigned int lanes, unsigned int bpp)
+{
+	unsigned long disp_rate;
+	u64 target_bitclk;
+	u32 bitclk_div, pclk_div, pclk2bclk, sclk_val;
+
+	disp_rate = clk_get_rate(mmp->disp_clk);
+	if (!disp_rate)
+		disp_rate = 624000000UL;
+
+	if (mmp->dsi && lanes > 0) {
+		/*
+		 * DSI bit clock = (htotal * vtotal * vrefresh * bpp) / lanes.
+		 * Use mode->clock (in kHz) when available; derive nominal
+		 * refresh rate from the mode timings so DSI and LVDS bridge
+		 * pixel clocks stay locked to ~60 Hz.
+		 */
+		u64 pixclk_hz = (u64)mode->htotal * mode->vtotal *
+				drm_mode_vrefresh(mode);
+
+		if (!pixclk_hz)
+			pixclk_hz = (u64)mode->clock * 1000;
+
+		target_bitclk = div_u64(pixclk_hz * bpp, lanes);
+		if (!target_bitclk)
+			target_bitclk = 312000000ULL;
+
+		bitclk_div = DIV_ROUND_CLOSEST_ULL(disp_rate, target_bitclk);
+		bitclk_div = clamp_t(u32, bitclk_div, 1, 15);
+
+		pclk2bclk = (lanes > 2) ? 2 : 1;
+		pclk_div = (bitclk_div * 8) / pclk2bclk;
+		pclk_div = clamp_t(u32, pclk_div, 1, 255);
+
+		sclk_val = SCLK_SOURCE_DISP1 | BIT(12) |
+			   (bitclk_div << DSI1_BITCLK_DIV_SHIFT) |
+			   pclk_div;
+		writel(sclk_val, mmp->regs + LCD_CFG_SCLK_DIV);
+
+		mmp->dsi_bitclk_hz = disp_rate / bitclk_div;
+		mmp_dsi_set_bitclk(mmp->dsi, mmp->dsi_bitclk_hz);
+	} else {
+		u32 div = DIV_ROUND_CLOSEST_ULL(disp_rate,
+						(u64)mode->clock * 1000);
+
+		div = clamp_t(u32, div, 2, 255);
+		sclk_val = SCLK_SOURCE_DISP1 | div;
+		writel(sclk_val, mmp->regs + LCD_CFG_SCLK_DIV);
+	}
+}
+
+static void mmp_crtc_atomic_enable(struct drm_crtc *crtc,
+				   struct drm_atomic_commit *state)
+{
+	struct mmp_drm *mmp = to_mmp_drm(crtc->dev);
+	const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
+	unsigned int lanes = 4, bpp = 24;
+	u32 hfp, hbp, vfp, vbp;
+	u32 h_porch, total_x, total_y, vsync_ctrl;
+	u32 val;
+	int ret;
+
+	ret = clk_prepare_enable(mmp->axi_clk);
+	if (ret) {
+		dev_err(mmp->dev, "failed to enable disp_axi clock: %d\n", ret);
+		return;
+	}
+
+	ret = clk_prepare_enable(mmp->disp_clk);
+	if (ret) {
+		dev_err(mmp->dev, "failed to enable disp1 clock: %d\n", ret);
+		clk_disable_unprepare(mmp->axi_clk);
+		return;
+	}
+
+	if (mmp->dsi)
+		mmp_dsi_get_link_params(mmp->dsi, &lanes, &bpp);
+
+	/* LCD global control must be configured before other registers */
+	val = readl_relaxed(mmp->regs + LCD_TOP_CTRL);
+	val |= LCD_TOP_CTRL_DEFAULT;
+	writel_relaxed(val, mmp->regs + LCD_TOP_CTRL);
+
+	writel_relaxed(CFG_CYC_BURST_LEN16, mmp->regs + SPU_IOPAD_CONTROL);
+	writel_relaxed(0, mmp->regs + LCD_SPU_BLANKCOLOR);
+	writel_relaxed(0, mmp->regs + LCD_CFG_GRA_START_ADDR1);
+	writel_relaxed(LCD_DMA_CTRL1_DEFAULT, mmp->regs + LCD_SPU_DMA_CTRL1);
+
+	val = readl_relaxed(mmp->regs + LCD_SPU_DMA_CTRL0);
+	val |= CFG_ARBFAST_ENA | CFG_GRA_HSMOOTH;
+	writel_relaxed(val, mmp->regs + LCD_SPU_DMA_CTRL0);
+
+	mmp_crtc_configure_sclk(mmp, mode, lanes, bpp);
+
+	hfp = mode->hsync_start - mode->hdisplay;
+	hbp = mode->htotal - mode->hsync_end;
+	vfp = mode->vsync_start - mode->vdisplay;
+	vbp = mode->vtotal - mode->vsync_end;
+
+	writel_relaxed((mode->vdisplay << 16) | mode->hdisplay,
+		       mmp->regs + LCD_SPU_V_H_ACTIVE);
+
+	if (mmp->dsi && lanes > 0) {
+		u32 vec = ((lanes <= 2) ? 1 : 2) * 10 * (bpp / 8) / lanes;
+		u32 scaled_hfp = (mode->hdisplay + hfp) * vec / 10 -
+				 mode->hdisplay;
+		u32 scaled_hbp = hbp * vec / 10;
+
+		h_porch = (scaled_hbp << 16) | scaled_hfp;
+		total_x = mode->htotal * vec / 10;
+		vsync_ctrl = 0x01330133;
+
+		/* DSI drives panel timing in master mode */
+		val = readl_relaxed(mmp->regs + TIMING_MASTER_CONTROL);
+		val &= ~(MASTER_ENH_PN | MASTER_ENV_PN | DSI_START_SEL_PN_MASK);
+		val |= MASTER_ENH_PN | MASTER_ENV_PN;
+		writel_relaxed(val, mmp->regs + TIMING_MASTER_CONTROL);
+	} else {
+		h_porch = (hbp << 16) | hfp;
+		total_x = mode->htotal;
+		vsync_ctrl = (hbp << 16) | hbp;
+	}
+
+	total_y = mode->vtotal;
+
+	writel_relaxed(h_porch, mmp->regs + LCD_SPU_H_PORCH);
+	writel_relaxed((vbp << 16) | vfp, mmp->regs + LCD_SPU_V_PORCH);
+	writel_relaxed((total_y << 16) | total_x,
+		       mmp->regs + LCD_SPUT_V_H_TOTAL);
+	writel_relaxed(vsync_ctrl, mmp->regs + LCD_PN_SEPXLCNT);
+
+	val = CFG_DUMB_ENA;
+	if (!(mode->flags & DRM_MODE_FLAG_PVSYNC))
+		val |= CFG_INV_VSYNC;
+	if (!(mode->flags & DRM_MODE_FLAG_PHSYNC))
+		val |= CFG_INV_HSYNC;
+	writel(val, mmp->regs + LCD_SPU_DUMB_CTRL);
+
+	drm_crtc_vblank_on(crtc);
+}
+
+static void mmp_crtc_atomic_disable(struct drm_crtc *crtc,
+				    struct drm_atomic_commit *state)
+{
+	struct mmp_drm *mmp = to_mmp_drm(crtc->dev);
+	unsigned long flags;
+	u32 val;
+
+	drm_crtc_vblank_off(crtc);
+
+	val = readl_relaxed(mmp->regs + LCD_SPU_DUMB_CTRL);
+	val &= ~CFG_DUMB_ENA;
+	writel(val, mmp->regs + LCD_SPU_DUMB_CTRL);
+
+	val = readl_relaxed(mmp->regs + LCD_SPU_DMA_CTRL0);
+	val &= ~(CFG_GRA_ENA | CFG_DMA_ENA);
+	writel(val, mmp->regs + LCD_SPU_DMA_CTRL0);
+
+	mmp_crtc_write_irq_ena(mmp, 0);
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (mmp->event) {
+		drm_crtc_send_vblank_event(crtc, mmp->event);
+		mmp->event = NULL;
+		drm_crtc_vblank_put(crtc);
+	}
+	if (crtc->state->event && !crtc->state->active) {
+		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+		crtc->state->event = NULL;
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	clk_disable_unprepare(mmp->disp_clk);
+	clk_disable_unprepare(mmp->axi_clk);
+}
+
+static void mmp_crtc_atomic_flush(struct drm_crtc *crtc,
+				  struct drm_atomic_commit *state)
+{
+	struct mmp_drm *mmp = to_mmp_drm(crtc->dev);
+	struct drm_pending_vblank_event *event = crtc->state->event;
+	unsigned long flags;
+
+	if (!event)
+		return;
+
+	crtc->state->event = NULL;
+
+	if (drm_crtc_vblank_get(crtc) == 0) {
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		mmp->event = event;
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	} else {
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		drm_crtc_send_vblank_event(crtc, event);
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	}
+}
+
+static const struct drm_crtc_helper_funcs mmp_crtc_helper_funcs = {
+	.atomic_enable = mmp_crtc_atomic_enable,
+	.atomic_disable = mmp_crtc_atomic_disable,
+	.atomic_flush = mmp_crtc_atomic_flush,
+};
+
+static const struct drm_crtc_funcs mmp_crtc_funcs = {
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.destroy = drm_crtc_cleanup,
+	.reset = drm_atomic_helper_crtc_reset,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	.enable_vblank = mmp_crtc_enable_vblank,
+	.disable_vblank = mmp_crtc_disable_vblank,
+};
+
+int mmp_crtc_init(struct mmp_drm *mmp)
+{
+	int ret;
+
+	ret = mmp_plane_init(mmp, &mmp->primary, DRM_PLANE_TYPE_PRIMARY);
+	if (ret)
+		return ret;
+
+	ret = mmp_plane_init(mmp, &mmp->overlay, DRM_PLANE_TYPE_OVERLAY);
+	if (ret)
+		return ret;
+
+	ret = drm_crtc_init_with_planes(&mmp->drm, &mmp->crtc,
+					&mmp->primary.base, NULL,
+					&mmp_crtc_funcs, "mmp-pn");
+	if (ret)
+		return ret;
+
+	drm_crtc_helper_add(&mmp->crtc, &mmp_crtc_helper_funcs);
+	return 0;
+}
