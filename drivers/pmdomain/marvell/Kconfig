@@ -15,4 +15,17 @@ config PXA1908_PM_DOMAINS
 	help
 	  Say Y here to enable support for Marvell PXA1908's power domanis.
 
+config PXA988_PM_DOMAINS
+	tristate "Marvell PXA988/PXA986 power domains"
+	depends on OF
+	depends on PM
+	default y if ARCH_MMP && ARM
+	select AUXILIARY_BUS
+	select MFD_SYSCON
+	select PM_GENERIC_DOMAINS
+	select PM_GENERIC_DOMAINS_OF
+	help
+	  Say Y here to enable support for the GPU, VPU and ISP power
+	  islands of the Marvell PXA988/PXA986 APMU.
+
 endmenu

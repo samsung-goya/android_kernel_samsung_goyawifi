@@ -229,6 +229,7 @@
 				compatible = "marvell,pxa988-apmu", "syscon";
 				reg = <0x82800 0x1000>;
 				#clock-cells = <1>;
+				#power-domain-cells = <1>;
 			};
 
 			usbphy: phy@7000 {
