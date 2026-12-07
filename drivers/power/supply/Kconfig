@@ -86,6 +86,14 @@ config TEST_POWER
 	help
 	  This driver is used for testing. It's safe to say M here.
 
+config BATTERY_88PM822
+	tristate "Marvell 88PM822 GPADC Battery Fuel Gauge"
+	depends on MFD_88PM800
+	depends on IIO
+	help
+	  Say Y to enable support for the Marvell 88PM822 GPADC-based
+	  battery fuel gauge driver.
+
 config BATTERY_88PM860X
 	tristate "Marvell 88PM860x battery driver"
 	depends on MFD_88PM860X
@@ -881,6 +889,16 @@ config CHARGER_SGM41542
 	select REGMAP_I2C
 	help
 	  Say Y to enable support for the SGM41542 battery charger.
+
+config CHARGER_SMB328
+	tristate "Summit Microelectronics SMB328AET Battery Charger"
+	depends on I2C
+	depends on EXTCON
+	depends on REGULATOR
+	select REGMAP_I2C
+	help
+	  Say Y to include support for Summit Microelectronics SMB328AET
+	  switching battery charger and 5V OTG VBUS boost regulator.
 
 config CHARGER_SMB347
 	tristate "Summit Microelectronics SMB3XX Battery Charger"

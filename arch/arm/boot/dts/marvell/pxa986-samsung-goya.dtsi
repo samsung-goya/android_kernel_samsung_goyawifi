@@ -129,6 +129,48 @@
 		#size-cells = <0>;
 	};
 
+	battery: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <3600000>;
+		voltage-min-design-microvolt = <3350000>;
+		voltage-max-design-microvolt = <4330000>;
+		constant-charge-voltage-max-microvolt = <4330000>;
+		constant-charge-current-max-microamp = <1550000>;
+		charge-term-current-microamp = <200000>;
+		ocv-capacity-celsius = <25>;
+		ocv-capacity-table-0 = <
+			4320000 100
+			4267000 95
+			4210000 90
+			4156000 85
+			4104000 80
+			4056000 75
+			4010000 70
+			3967000 65
+			3916000 60
+			3877000 55
+			3850000 50
+			3828000 45
+			3809000 40
+			3794000 35
+			3778000 30
+			3759000 25
+			3742000 20
+			3719000 15
+			3694000 10
+			3670000 5
+			3373000 0
+		>;
+	};
+
+	battery_fg: battery-fuelgauge {
+		compatible = "marvell,88pm822-battery";
+		io-channels = <&pmic_gpadc 0>, <&pmic_gpadc 5>;
+		io-channel-names = "vbat", "temp";
+		monitored-battery = <&battery>;
+		power-supplies = <&charger>;
+	};
+
 	i2c_charger: i2c-charger {
 		compatible = "i2c-gpio";
 		pinctrl-names = "default";
@@ -138,6 +180,26 @@
 		i2c-gpio,delay-us = <5>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+
+		charger: charger@34 {
+			compatible = "summit,smb328";
+			reg = <0x34>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&chg_pins>;
+			interrupt-parent = <&gpio>;
+			interrupts = <8 IRQ_TYPE_EDGE_FALLING>;
+			charge-enable-gpios = <&gpio 98 GPIO_ACTIVE_LOW>;
+			extcon = <&muic>;
+			monitored-battery = <&battery>;
+
+			regulators {
+				smb328_otg_vbus: usb-otg-vbus {
+					regulator-name = "smb328-otg-vbus";
+					regulator-min-microvolt = <5000000>;
+					regulator-max-microvolt = <5000000>;
+				};
+			};
+		};
 	};
 
 	i2c_muic: i2c-muic {
@@ -313,6 +375,14 @@
 		MFP_PULL_FLOAT;
 	};
 
+	chg_pins: chg-pins {
+		pinctrl-single,pins = <
+			GPIO8 AF0
+			GPIO98 AF0
+		>;
+		MFP_PULL_UP;
+	};
+
 	i2c_muic_pins: i2c-muic-pins {
 		pinctrl-single,pins = <
 			GPIO49 AF0
@@ -325,7 +395,7 @@
 		pinctrl-single,pins = <
 			GPIO93 AF0
 		>;
-		MFP_DEFAULT;
+		MFP_PULL_UP;
 	};
 
 	bt532_irq_pins: bt532-irq-pins {
