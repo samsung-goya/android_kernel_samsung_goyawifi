@@ -152,6 +152,17 @@
 				status = "disabled";
 			};
 
+			uart1: serial@18000 {
+				compatible = "mrvl,mmp-uart", "intel,xscale-uart";
+				reg = <0x18000 0x1000>;
+				reg-shift = <2>;
+				reg-io-width = <4>;
+				interrupts = <GIC_SPI 28 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&apbc PXA988_CLK_UART1>;
+				resets = <&apbc PXA988_CLK_UART1>;
+				status = "disabled";
+			};
+
 			gpio: gpio@19000 {
 				compatible = "marvell,mmp-gpio";
 				reg = <0x19000 0x800>;
