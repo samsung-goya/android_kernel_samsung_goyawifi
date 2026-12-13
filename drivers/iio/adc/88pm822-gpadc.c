@@ -4,6 +4,7 @@
  */
 
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/iio/iio.h>
@@ -20,7 +21,10 @@
 					 PM800_MEAS_GP4_EN)
 #define PM822_GPADC_NON_STOP		BIT(1)
 #define PM822_GPADC_BIAS3		0x0D
+#define PM822_GPADC_BIAS4		0x0E
 #define PM822_GPADC_BIAS_OUT2		BIT(6)
+#define PM822_GPADC_BIAS_OUT3		BIT(7)
+#define PM822_GPADC_GP_BIAS_EN3		BIT(3)
 
 #define PM822_GPADC0_MEAS1		0x54
 #define PM822_GPADC1_MEAS1		0x56
@@ -151,6 +155,28 @@ static int pm822_gpadc_hw_init(struct device *dev, struct regmap *map)
 					 PM800_GPADC_GP_BIAS_EN2);
 		if (ret)
 			return ret;
+	}
+
+	if (!device_property_read_u32(dev, "marvell,gpadc3-bias-ua", &bias_ua)) {
+		if (bias_ua == 31)
+			bias_code = 0x06;
+		else
+			bias_code = clamp_val(bias_ua / 5, 0U, 0x0fU);
+
+		ret = regmap_update_bits(map, PM822_GPADC_BIAS4, 0x0f,
+					 bias_code);
+		if (ret)
+			return ret;
+
+		ret = regmap_update_bits(map, PM800_GP_BIAS_ENA1,
+					 PM822_GPADC_BIAS_OUT3 |
+					 PM822_GPADC_GP_BIAS_EN3,
+					 PM822_GPADC_BIAS_OUT3 |
+					 PM822_GPADC_GP_BIAS_EN3);
+		if (ret)
+			return ret;
+
+		usleep_range(10000, 15000);
 	}
 
 	return 0;
