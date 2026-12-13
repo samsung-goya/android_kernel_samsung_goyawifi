@@ -137,6 +137,15 @@
 				status = "disabled";
 			};
 
+			thermal: thermal@13200 {
+				compatible = "marvell,pxa988-thermal";
+				reg = <0x13200 0x50>;
+				interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&apbc PXA988_CLK_THERMAL>;
+				resets = <&apbc PXA988_CLK_THERMAL>;
+				#thermal-sensor-cells = <0>;
+			};
+
 			timer0: timer@14000 {
 				compatible = "mrvl,mmp-timer";
 				reg = <0x14000 0xc8>;

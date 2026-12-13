@@ -6,6 +6,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/media/video-interfaces.h>
+#include <dt-bindings/thermal/thermal.h>
 #include "pxa988.dtsi"
 #include "pxa988-pinfunc.h"
 
@@ -910,6 +911,7 @@
 			compatible = "marvell,88pm822-gpadc";
 			#io-channel-cells = <1>;
 			marvell,gpadc2-bias-ua = <31>;
+			marvell,gpadc3-bias-ua = <31>;
 		};
 
 		pmic_headset: headset {
@@ -1036,4 +1038,149 @@
 
 &vpu {
 	status = "okay";
+};
+
+/ {
+	board_thermistor: thermal-sensor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmic_gpadc 6>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = <
+			(-10000) 1368
+			(-9000)  1367
+			(-8000)  1366
+			(-7000)  1365
+			(-6000)  1364
+			(-5000)  1363
+			(-4000)  1362
+			(-3000)  1361
+			(-2000)  1360
+			(-1000)  1359
+			0        1358
+			1000     1357
+			2000     1356
+			3000     1355
+			4000     1312
+			5000     1263
+			6000     1207
+			7000     1170
+			8000     1120
+			9000     1075
+			10000    1030
+			11000    988
+			12000    952
+			13000    928
+			14000    890
+			15000    860
+			16000    825
+			17000    795
+			18000    765
+			19000    733
+			20000    703
+			21000    680
+			22000    660
+			23000    635
+			24000    610
+			25000    590
+			26000    565
+			27000    545
+			28000    525
+			29000    505
+			30000    485
+			31000    471
+			32000    457
+			33000    443
+			34000    429
+			35000    415
+			36000    401
+			37000    387
+			38000    373
+			39000    359
+			40000    342
+			41000    333
+			42000    324
+			43000    315
+			44000    306
+			45000    297
+			46000    288
+			47000    279
+			48000    270
+			49000    261
+			50000    252
+			51000    244
+			52000    236
+			53000    228
+			54000    220
+			55000    212
+			56000    204
+			57000    196
+			58000    188
+			59000    180
+			60000    170
+			61000    163
+			62000    156
+			63000    149
+			64000    142
+			65000    135
+			66000    127
+			67000    120
+			68000    113
+			69000    106
+			70000    99
+			71000    93
+			72000    87
+			73000    81
+			74000    75
+			75000    69
+		>;
+	};
+
+	thermal-zones {
+		soc-thermal {
+			polling-delay-passive = <2000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&thermal>;
+
+			trips {
+				soc_passive: soc-passive {
+					temperature = <85000>;
+					hysteresis = <2500>;
+					type = "passive";
+				};
+
+				soc_hot: soc-hot {
+					temperature = <95000>;
+					hysteresis = <2500>;
+					type = "hot";
+				};
+
+				soc_crit: soc-crit {
+					temperature = <105000>;
+					hysteresis = <2500>;
+					type = "critical";
+				};
+			};
+		};
+
+		board-thermal {
+			polling-delay-passive = <2000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&board_thermistor>;
+
+			trips {
+				board_passive: board-passive {
+					temperature = <45000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				board_crit: board-crit {
+					temperature = <60000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+	};
 };
