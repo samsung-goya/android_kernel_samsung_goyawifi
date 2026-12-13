@@ -279,6 +279,20 @@
 				status = "disabled";
 			};
 
+			ccic0: camera@a000 {
+				compatible = "marvell,pxa988-ccic";
+				reg = <0xa000 0x800>;
+				interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&apmu PXA988_CLK_CCIC0>,
+					 <&apmu PXA988_CLK_CCIC0>,
+					 <&apmu PXA988_CLK_CCIC0_PHY>;
+				clock-names = "axi", "func", "phy";
+				#clock-cells = <0>;
+				clock-output-names = "mclk";
+				power-domains = <&apmu PXA988_POWER_DOMAIN_ISP>;
+				status = "disabled";
+			};
+
 			lcd: display-controller@b000 {
 				compatible = "marvell,pxa988-display";
 				reg = <0xb000 0x400>;

@@ -5,6 +5,7 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/media/video-interfaces.h>
 #include "pxa988.dtsi"
 #include "pxa988-pinfunc.h"
 
@@ -522,6 +523,24 @@
 		MFP_DEFAULT;
 	};
 
+	cam_mclk_pins: cam-mclk-pins {
+		pinctrl-single,pins = <
+			GPIO77 AF1
+		>;
+		DS_MEDIUM;
+		PULL_NONE;
+		EDGE_NONE;
+		LPM_DRIVE_LOW;
+	};
+
+	cam_rst_stby_pins: cam-rst-stby-pins {
+		pinctrl-single,pins = <
+			GPIO14 AF0
+			GPIO15 AF0
+		>;
+		MFP_DEFAULT;
+	};
+
 	sdh0_pins: sdh0-pins {
 		pinctrl-single,pins = <
 			MMC1_DAT3 AF0
@@ -626,6 +645,37 @@
 	scl-gpios = <&gpio 53 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 	sda-gpios = <&gpio 54 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 	status = "okay";
+
+	sr200pc20m: camera@20 {
+		compatible = "siliconfile,sr200pc20m";
+		reg = <0x20>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk_pins &cam_rst_stby_pins>;
+		clocks = <&ccic0>;
+		clock-names = "mclk";
+		vddio-supply = <&reg_cam_io_1v8>;
+		vdda-supply = <&reg_cam_a_2v8>;
+		enable-gpios = <&gpio 14 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio 15 GPIO_ACTIVE_LOW>;
+
+		port {
+			sr200pc20m_out: endpoint {
+				remote-endpoint = <&ccic0_in>;
+			};
+		};
+	};
+};
+
+&ccic0 {
+	status = "okay";
+
+	port {
+		ccic0_in: endpoint {
+			remote-endpoint = <&sr200pc20m_out>;
+			bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+			data-lanes = <1>;
+		};
+	};
 };
 
 &twsi1 {
