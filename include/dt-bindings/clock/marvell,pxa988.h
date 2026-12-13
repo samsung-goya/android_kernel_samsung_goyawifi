@@ -79,5 +79,6 @@
 #define PXA988_CLK_GEU			19
 #define PXA988_CLK_CPU			20
 #define PXA988_CLK_TWD			21
+#define PXA988_CLK_CCIC0_PHY		22
 
 #endif /* __DTS_MARVELL_PXA988_CLOCK_H */

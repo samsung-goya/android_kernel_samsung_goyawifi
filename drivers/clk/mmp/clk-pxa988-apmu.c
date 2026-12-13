@@ -27,6 +27,7 @@
 #define APMU_SDH1		0x058
 #define APMU_USB		0x05c
 #define APMU_GEU		0x068
+#define APMU_CCIC_DBG		0x088
 #define APMU_VPU		0x0a4
 #define APMU_PLL_SEL_STATUS	0x0c4
 #define APMU_GC			0x0cc
@@ -34,7 +35,7 @@
 #define APMU_GC2D		0x0f4
 #define APMU_CC2SR		0x104
 
-#define APMU_NR_CLKS		22
+#define APMU_NR_CLKS		23
 
 struct pxa988_apmu_clk_unit {
 	struct mmp_clk_unit unit;
@@ -241,6 +242,95 @@ static void __init pxa988_register_cpu_twd(struct mmp_clk_unit *unit,
 	}
 }
 
+#define APMU_CCIC_CSI_DPHY_RST	BIT(2)
+#define APMU_CCIC_PHY_EN	(BIT(5) | BIT(8) | BIT(9))
+#define APMU_CCIC_PHY_DIS	(BIT(5) | BIT(9))
+#define APMU_CCIC_PHYCLK_SEL	BIT(7)
+#define APMU_CCIC_PHYSLOW_PRER	(0x1a << 10)
+#define APMU_CCIC_PHYCLK_MASK	(APMU_CCIC_PHYCLK_SEL | (0x1f << 10))
+#define APMU_CCIC_DBG_DPHY_EN	(BIT(25) | BIT(26))
+
+struct pxa988_ccic_phy {
+	struct clk_hw hw;
+	void __iomem *base;
+};
+
+static int pxa988_ccic_phy_enable(struct clk_hw *hw)
+{
+	struct pxa988_ccic_phy *phy = container_of(hw, struct pxa988_ccic_phy, hw);
+	unsigned long flags;
+	u32 val;
+
+	spin_lock_irqsave(&ccic0_lock, flags);
+	val = readl_relaxed(phy->base + APMU_CCIC0);
+	val &= ~APMU_CCIC_PHYCLK_MASK;
+	val |= APMU_CCIC_PHYSLOW_PRER | APMU_CCIC_PHYCLK_SEL;
+	val |= APMU_CCIC_CSI_DPHY_RST | APMU_CCIC_PHY_EN;
+	writel_relaxed(val, phy->base + APMU_CCIC0);
+
+	val = readl_relaxed(phy->base + APMU_CCIC_DBG);
+	val |= APMU_CCIC_DBG_DPHY_EN;
+	writel_relaxed(val, phy->base + APMU_CCIC_DBG);
+	spin_unlock_irqrestore(&ccic0_lock, flags);
+
+	return 0;
+}
+
+static void pxa988_ccic_phy_disable(struct clk_hw *hw)
+{
+	struct pxa988_ccic_phy *phy = container_of(hw, struct pxa988_ccic_phy, hw);
+	unsigned long flags;
+	u32 val;
+
+	spin_lock_irqsave(&ccic0_lock, flags);
+	val = readl_relaxed(phy->base + APMU_CCIC0);
+	val &= ~(APMU_CCIC_CSI_DPHY_RST | APMU_CCIC_PHY_DIS);
+	writel_relaxed(val, phy->base + APMU_CCIC0);
+
+	val = readl_relaxed(phy->base + APMU_CCIC_DBG);
+	val &= ~APMU_CCIC_DBG_DPHY_EN;
+	writel_relaxed(val, phy->base + APMU_CCIC_DBG);
+	spin_unlock_irqrestore(&ccic0_lock, flags);
+}
+
+static int pxa988_ccic_phy_is_enabled(struct clk_hw *hw)
+{
+	struct pxa988_ccic_phy *phy = container_of(hw, struct pxa988_ccic_phy, hw);
+
+	return (readl_relaxed(phy->base + APMU_CCIC0) & APMU_CCIC_PHY_DIS) ==
+	       APMU_CCIC_PHY_DIS;
+}
+
+static const struct clk_ops pxa988_ccic_phy_ops = {
+	.enable = pxa988_ccic_phy_enable,
+	.disable = pxa988_ccic_phy_disable,
+	.is_enabled = pxa988_ccic_phy_is_enabled,
+};
+
+static void __init pxa988_register_ccic_phy(struct mmp_clk_unit *unit,
+					    void __iomem *base)
+{
+	struct pxa988_ccic_phy *phy;
+	struct clk_init_data init = {
+		.name = "ccic0_phy_clk",
+		.ops = &pxa988_ccic_phy_ops,
+	};
+	struct clk *clk;
+
+	phy = kzalloc_obj(*phy);
+	if (!phy)
+		return;
+
+	phy->base = base;
+	phy->hw.init = &init;
+	clk = clk_register(NULL, &phy->hw);
+	if (IS_ERR(clk)) {
+		kfree(phy);
+		return;
+	}
+	mmp_clk_add(unit, PXA988_CLK_CCIC0_PHY, clk);
+}
+
 static void __init pxa988_apmu_clk_init(struct device_node *np)
 {
 	struct pxa988_apmu_clk_unit *pxa_unit;
@@ -315,6 +405,7 @@ static void __init pxa988_apmu_clk_init(struct device_node *np)
 			       ARRAY_SIZE(apmu_gate_clks));
 
 	pxa988_register_cpu_twd(unit, pxa_unit->base);
+	pxa988_register_ccic_phy(unit, pxa_unit->base);
 }
 CLK_OF_DECLARE_DRIVER(pxa988_apmu, "marvell,pxa988-apmu", pxa988_apmu_clk_init);
 
