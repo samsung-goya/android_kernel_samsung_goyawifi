@@ -129,6 +129,20 @@
 		i2c-gpio,delay-us = <5>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+
+		accelerometer@18 {
+			compatible = "bosch,bma254";
+			reg = <0x18>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&accel_int_pins>;
+			interrupt-parent = <&gpio>;
+			interrupts = <10 IRQ_TYPE_EDGE_RISING>;
+			vdd-supply = <&ldo11>;
+			vddio-supply = <&buck2>;
+			mount-matrix = "0", "1", "0",
+				       "1", "0", "0",
+				       "0", "0", "-1";
+		};
 	};
 
 	battery: battery {
@@ -419,6 +433,13 @@
 			GPIO36 AF0
 		>;
 		MFP_PULL_FLOAT;
+	};
+
+	accel_int_pins: accel-int-pins {
+		pinctrl-single,pins = <
+			GPIO10 AF0
+		>;
+		MFP_PULL_DOWN;
 	};
 
 	i2c_charger_pins: i2c-charger-pins {
