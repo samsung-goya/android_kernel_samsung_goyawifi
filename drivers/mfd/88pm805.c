@@ -212,10 +212,79 @@ out_codec:
 	return ret;
 }
 
+static int pm805_i2c_write(void *context, const void *data, size_t count)
+{
+	struct i2c_client *client = context;
+	const u8 *buf = data;
+	int attempt, ret;
+
+	for (attempt = 0; attempt < 4; attempt++) {
+		ret = i2c_master_send(client, data, count);
+		if (ret == count) {
+			/*
+			 * Registers 0x01..0x06 live in the 32.768 kHz domain;
+			 * give them >3 clock cycles to settle before another
+			 * back-to-back I2C transfer.
+			 */
+			if (buf[0] <= PM805_INT_MASK2)
+				usleep_range(120, 200);
+			return 0;
+		}
+		if (ret >= 0)
+			ret = -EIO;
+		if (ret != -ECONNREFUSED && ret != -EAGAIN)
+			return ret;
+		usleep_range(120, 200);
+	}
+
+	return ret;
+}
+
+static int pm805_i2c_read(void *context, const void *reg_buf, size_t reg_size,
+			  void *val_buf, size_t val_size)
+{
+	struct i2c_client *client = context;
+	struct i2c_msg xfer[2] = {
+		{
+			.addr = client->addr,
+			.flags = 0,
+			.len = reg_size,
+			.buf = (void *)reg_buf,
+		},
+		{
+			.addr = client->addr,
+			.flags = I2C_M_RD,
+			.len = val_size,
+			.buf = val_buf,
+		},
+	};
+	int attempt, ret;
+
+	for (attempt = 0; attempt < 4; attempt++) {
+		ret = i2c_transfer(client->adapter, xfer, 2);
+		if (ret == 2)
+			return 0;
+		if (ret >= 0)
+			ret = -EIO;
+		if (ret != -ECONNREFUSED && ret != -EAGAIN)
+			return ret;
+		usleep_range(120, 200);
+	}
+
+	return ret;
+}
+
+static const struct regmap_bus pm805_regmap_bus = {
+	.write = pm805_i2c_write,
+	.read = pm805_i2c_read,
+	.val_format_endian_default = REGMAP_ENDIAN_LITTLE,
+};
+
 static int pm805_probe(struct i2c_client *client)
 {
 	int ret = 0;
 	struct pm80x_chip *chip;
+	struct regmap *map;
 	struct pm80x_platform_data *pdata = dev_get_platdata(&client->dev);
 
 	ret = pm80x_init(client);
@@ -225,6 +294,14 @@ static int pm805_probe(struct i2c_client *client)
 	}
 
 	chip = i2c_get_clientdata(client);
+
+	map = devm_regmap_init(&client->dev, &pm805_regmap_bus, client,
+			       &pm80x_regmap_config);
+	if (IS_ERR(map)) {
+		ret = PTR_ERR(map);
+		goto err_805_init;
+	}
+	chip->regmap = map;
 
 	ret = device_805_init(chip);
 	if (ret) {
