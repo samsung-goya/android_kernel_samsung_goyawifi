@@ -111,6 +111,12 @@ static struct mcam_format_struct {
 		.planar		= false,
 	},
 	{
+		.pixelformat	= V4L2_PIX_FMT_UYVY,
+		.mbus_code	= MEDIA_BUS_FMT_UYVY8_2X8,
+		.bpp		= 2,
+		.planar		= false,
+	},
+	{
 		.pixelformat	= V4L2_PIX_FMT_YVYU,
 		.mbus_code	= MEDIA_BUS_FMT_YUYV8_2X8,
 		.bpp		= 2,
@@ -298,7 +304,8 @@ static void mcam_enable_mipi(struct mcam_camera *mcam)
 		 * 0x47 actives 4 lanes
 		 */
 		mcam_reg_write(mcam, REG_CSI2_CTRL0,
-			CSI2_C0_MIPI_EN | CSI2_C0_ACT_LANE(mcam->lane));
+			CSI2_C0_MIPI_EN | CSI2_C0_EOF_VSYNC |
+			CSI2_C0_ACT_LANE(mcam->lane));
 		mcam->mipi_enabled = true;
 	}
 }
@@ -760,6 +767,7 @@ static void mcam_ctlr_image(struct mcam_camera *cam)
 			C0_DF_YUV | C0_YUV_420PL | C0_YUVE_VYUY, C0_DF_MASK);
 		break;
 	case V4L2_PIX_FMT_YUYV:
+	case V4L2_PIX_FMT_UYVY:
 		mcam_reg_write_mask(cam, REG_CTRL0,
 			C0_DF_YUV | C0_YUV_PACKED | C0_YUVE_NOSWAP, C0_DF_MASK);
 		break;
@@ -1709,6 +1717,7 @@ static void mcam_frame_complete(struct mcam_camera *cam, int frame)
 int mccic_irq(struct mcam_camera *cam, unsigned int irqs)
 {
 	unsigned int frame, handled = 0;
+	bool sof = false;
 
 	mcam_reg_write(cam, REG_IRQSTAT, FRAMEIRQS); /* Clear'em all */
 	/*
@@ -1739,10 +1748,11 @@ int mccic_irq(struct mcam_camera *cam, unsigned int irqs)
 		if (irqs & (IRQ_SOF0 << frame)) {
 			set_bit(CF_FRAME_SOF0 + frame, &cam->flags);
 			handled = IRQ_HANDLED;
+			sof = true;
 		}
 	}
 
-	if (handled == IRQ_HANDLED) {
+	if (sof) {
 		set_bit(CF_DMA_ACTIVE, &cam->flags);
 		if (cam->buffer_mode == B_DMA_sg)
 			mcam_ctlr_stop(cam);

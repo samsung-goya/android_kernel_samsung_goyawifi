@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/videodev2.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-fwnode.h>
 #include <linux/platform_data/media/mmp-camera.h>
 #include <linux/device.h>
 #include <linux/of.h>
@@ -35,11 +36,35 @@ MODULE_LICENSE("GPL");
 
 static char *mcam_clks[] = {"axi", "func", "phy"};
 
+struct mmp_camera_of_data {
+	int mclk_src;
+	int mclk_div;
+	enum mcam_buffer_mode buffer_mode;
+	int dphy[3];
+};
+
+static const struct mmp_camera_of_data mmp2_ccic_data = {
+	/*
+	 * Values that work well on an OLPC XO 1.75 with a parallel bus sensor.
+	 */
+	.mclk_src = 3,
+	.mclk_div = 2,
+	.buffer_mode = B_DMA_sg,
+};
+
+static const struct mmp_camera_of_data pxa988_ccic_data = {
+	.mclk_src = 3,
+	.mclk_div = 17,
+	.buffer_mode = B_DMA_contig,
+	.dphy = { 0x0b05, 0x11, 0x0900 },
+};
+
 struct mmp_camera {
 	struct platform_device *pdev;
 	struct mcam_camera mcam;
 	struct list_head devlist;
 	struct clk *mipi_clk;
+	int dphy[3];
 	int irq;
 };
 
@@ -63,6 +88,9 @@ static void mmpcam_calc_dphy(struct mcam_camera *mcam)
 	struct mmp_camera_platform_data *pdata = cam->pdev->dev.platform_data;
 	struct device *dev = &cam->pdev->dev;
 	unsigned long tx_clk_esc;
+
+	if (!pdata)
+		return;
 
 	/*
 	 * If CSI2_DPHY3 is calculated dynamically,
@@ -180,7 +208,9 @@ static int mmpcam_probe(struct platform_device *pdev)
 	struct mcam_camera *mcam;
 	struct resource *res;
 	struct fwnode_handle *ep;
+	const struct mmp_camera_of_data *of_data;
 	struct mmp_camera_platform_data *pdata;
+	struct v4l2_fwnode_endpoint vep = { .bus_type = 0 };
 	struct v4l2_async_connection *asd;
 	int ret;
 
@@ -195,38 +225,56 @@ static int mmpcam_probe(struct platform_device *pdev)
 	mcam->calc_dphy = mmpcam_calc_dphy;
 	mcam->dev = &pdev->dev;
 	pdata = pdev->dev.platform_data;
+	of_data = of_device_get_match_data(&pdev->dev);
 	if (pdata) {
 		mcam->mclk_src = pdata->mclk_src;
 		mcam->mclk_div = pdata->mclk_div;
 		mcam->bus_type = pdata->bus_type;
 		mcam->dphy = pdata->dphy;
 		mcam->lane = pdata->lane;
+		mcam->buffer_mode = B_DMA_sg;
+	} else if (of_data) {
+		mcam->mclk_src = of_data->mclk_src;
+		mcam->mclk_div = of_data->mclk_div;
+		mcam->buffer_mode = of_data->buffer_mode;
+		memcpy(cam->dphy, of_data->dphy, sizeof(cam->dphy));
+		mcam->dphy = cam->dphy;
 	} else {
-		/*
-		 * These are values that used to be hardcoded in mcam-core and
-		 * work well on a OLPC XO 1.75 with a parallel bus sensor.
-		 * If it turns out other setups make sense, the values should
-		 * be obtained from the device tree.
-		 */
 		mcam->mclk_src = 3;
 		mcam->mclk_div = 2;
+		mcam->buffer_mode = B_DMA_sg;
 	}
+
+	ep = fwnode_graph_get_next_endpoint(of_fwnode_handle(pdev->dev.of_node),
+					    NULL);
+	if (!ep)
+		return -ENODEV;
+
+	if (!pdata && !v4l2_fwnode_endpoint_parse(ep, &vep) &&
+	    vep.bus_type == V4L2_MBUS_CSI2_DPHY) {
+		mcam->bus_type = vep.bus_type;
+		mcam->lane = vep.bus.mipi_csi2.num_data_lanes;
+	}
+
 	if (mcam->bus_type == V4L2_MBUS_CSI2_DPHY) {
 		cam->mipi_clk = devm_clk_get(mcam->dev, "mipi");
-		if ((IS_ERR(cam->mipi_clk) && mcam->dphy[2] == 0))
-			return PTR_ERR(cam->mipi_clk);
+		if (IS_ERR(cam->mipi_clk) && mcam->dphy[2] == 0) {
+			ret = PTR_ERR(cam->mipi_clk);
+			goto out_put_ep;
+		}
 	}
 	mcam->mipi_enabled = false;
 	mcam->chip_id = MCAM_ARMADA610;
-	mcam->buffer_mode = B_DMA_sg;
 	strscpy(mcam->bus_info, "platform:mmp-camera", sizeof(mcam->bus_info));
 	spin_lock_init(&mcam->dev_lock);
 	/*
 	 * Get our I/O memory.
 	 */
 	mcam->regs = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
-	if (IS_ERR(mcam->regs))
-		return PTR_ERR(mcam->regs);
+	if (IS_ERR(mcam->regs)) {
+		ret = PTR_ERR(mcam->regs);
+		goto out_put_ep;
+	}
 	mcam->regs_size = resource_size(res);
 
 	mcam_init_clk(mcam);
@@ -237,18 +285,11 @@ static int mmpcam_probe(struct platform_device *pdev)
 
 	ret = v4l2_device_register(mcam->dev, &mcam->v4l2_dev);
 	if (ret)
-		return ret;
+		goto out_put_ep;
 
 	/*
 	 * Create a match of the sensor against its OF node.
 	 */
-	ep = fwnode_graph_get_next_endpoint(of_fwnode_handle(pdev->dev.of_node),
-					    NULL);
-	if (!ep) {
-		ret = -ENODEV;
-		goto out_v4l2_device_unregister;
-	}
-
 	v4l2_async_nf_init(&mcam->notifier, &mcam->v4l2_dev);
 
 	asd = v4l2_async_nf_add_fwnode_remote(&mcam->notifier, ep,
@@ -295,7 +336,9 @@ out:
 	mccic_shutdown(mcam);
 out_v4l2_device_unregister:
 	v4l2_device_unregister(&mcam->v4l2_dev);
-
+	return ret;
+out_put_ep:
+	fwnode_handle_put(ep);
 	return ret;
 }
 
@@ -365,7 +408,8 @@ static const struct dev_pm_ops mmpcam_pm_ops = {
 };
 
 static const struct of_device_id mmpcam_of_match[] = {
-	{ .compatible = "marvell,mmp2-ccic", },
+	{ .compatible = "marvell,mmp2-ccic", .data = &mmp2_ccic_data },
+	{ .compatible = "marvell,pxa988-ccic", .data = &pxa988_ccic_data },
 	{},
 };
 MODULE_DEVICE_TABLE(of, mmpcam_of_match);

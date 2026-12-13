@@ -259,6 +259,7 @@ int mccic_resume(struct mcam_camera *cam);
 #define REG_CSI2_CTRL0	0x100
 #define   CSI2_C0_MIPI_EN (0x1 << 0)
 #define   CSI2_C0_ACT_LANE(n) ((n-1) << 1)
+#define   CSI2_C0_EOF_VSYNC (0x1 << 6)
 #define REG_CSI2_DPHY3	0x12c
 #define REG_CSI2_DPHY5	0x134
 #define REG_CSI2_DPHY6	0x138
