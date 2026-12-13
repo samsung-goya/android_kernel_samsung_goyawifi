@@ -425,10 +425,22 @@ static void i2c_pxa_abort(struct pxa_i2c *i2c)
 	       _ICR(i2c));
 }
 
+static void i2c_pxa_reset(struct pxa_i2c *i2c);
+
 static int i2c_pxa_wait_bus_not_busy(struct pxa_i2c *i2c)
 {
 	int timeout = DEF_TIMEOUT;
 	u32 isr;
+
+	/*
+	 * If the controller latched a busy bit (e.g. from a peripheral rail
+	 * powering down) while both physical lines are now high, reset the
+	 * controller immediately rather than stalling until timeout.
+	 */
+	isr = readl(_ISR(i2c));
+	if ((isr & i2c->busy_mask) &&
+	    readl(_IBMR(i2c)) == (IBMR_SCLS | IBMR_SDAS))
+		i2c_pxa_reset(i2c);
 
 	while (1) {
 		isr = readl(_ISR(i2c));
@@ -1331,11 +1343,9 @@ static void i2c_pxa_unprepare_recovery(struct i2c_adapter *adap)
 	 * handing control of the bus back to avoid the bus changing state.
 	 */
 	isr = readl(_ISR(i2c));
-	if (isr & i2c->busy_mask) {
-		dev_dbg(&i2c->adap.dev,
-			"recovery: resetting controller, ISR=0x%08x\n", isr);
-		i2c_pxa_do_reset(i2c);
-	}
+	dev_dbg(&i2c->adap.dev,
+		"recovery: resetting controller, ISR=0x%08x\n", isr);
+	i2c_pxa_do_reset(i2c);
 
 	WARN_ON(pinctrl_select_state(i2c->pinctrl, i2c->pinctrl_default));
 
@@ -1489,7 +1499,7 @@ static int i2c_pxa_probe(struct platform_device *dev)
 	i2c->hs_mask = pxa_reg_layout[i2c_type].hs;
 
 	i2c->busy_mask = ISR_UB | ISR_IBB;
-	if (i2c_type == REGS_A3700)
+	if (i2c_type == REGS_A3700 || i2c_type == REGS_PXA910)
 		i2c->busy_mask |= ISR_A3700_EBB;
 
 	if (i2c_type != REGS_CE4100)
@@ -1546,7 +1556,8 @@ static int i2c_pxa_probe(struct platform_device *dev)
 	 * the generic recovery initialization code. The reset will
 	 * be performed later, prior to the first transfer.
 	 */
-	if (i2c_type == REGS_A3700 && i2c->adap.bus_recovery_info)
+	if ((i2c_type == REGS_A3700 || i2c_type == REGS_PXA910) &&
+	    i2c->adap.bus_recovery_info)
 		i2c->reset_before_xfer = true;
 	else
 		i2c_pxa_reset(i2c);
