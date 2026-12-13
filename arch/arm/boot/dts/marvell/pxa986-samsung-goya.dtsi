@@ -1028,3 +1028,7 @@
 	pinctrl-0 = <&ssp1_pins>;
 	status = "okay";
 };
+
+&vpu {
+	status = "okay";
+};

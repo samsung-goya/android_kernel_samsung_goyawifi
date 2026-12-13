@@ -59,6 +59,11 @@
 			reg = <0xd1004000 0xaa00>;
 		};
 
+		vsram: sram@d100ea00 {
+			compatible = "mmio-sram";
+			reg = <0xd100ea00 0x11600>;
+		};
+
 		scu: scu@d1dfe000 {
 			compatible = "arm,cortex-a9-scu";
 			reg = <0xd1dfe000 0x100>;
@@ -336,6 +341,22 @@
 						};
 					};
 				};
+			};
+
+			vpu: video-codec@d000 {
+				compatible = "marvell,pxa988-vpu", "cnm,coda7542";
+				reg = <0xd000 0x1000>;
+				interrupts = <GIC_SPI 25 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "bit";
+				clocks = <&apmu PXA988_CLK_VPU>,
+					 <&apmu PXA988_CLK_VPU_ACLK>;
+				clock-names = "per", "ahb";
+				assigned-clocks = <&apmu PXA988_CLK_VPU>,
+						  <&apmu PXA988_CLK_VPU_ACLK>;
+				assigned-clock-rates = <416000000>, <416000000>;
+				power-domains = <&apmu PXA988_POWER_DOMAIN_VPU>;
+				iram = <&vsram>;
+				status = "disabled";
 			};
 
 			sdh0: mmc@80000 {

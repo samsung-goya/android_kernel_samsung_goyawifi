@@ -26,6 +26,9 @@ properties:
           - const: fsl,imx53-vpu
           - const: cnm,coda7541
       - items:
+          - const: marvell,pxa988-vpu
+          - const: cnm,coda7542
+      - items:
           - enum:
               - fsl,imx6dl-vpu
               - fsl,imx6q-vpu
@@ -93,6 +96,16 @@ allOf:
         interrupts:
           maxItems: 1
 
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              enum:
+                - cnm,coda7542
+                - cnm,coda960
+    then:
+      properties:
         power-domains: false
 
 examples:
