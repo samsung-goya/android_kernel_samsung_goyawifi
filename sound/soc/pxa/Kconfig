@@ -37,6 +37,15 @@ config SND_MMP_SOC_SSPA
 	  Say Y if you want to add support for codecs attached to
 	  the MMP SSPA interface.
 
+config SND_MMP_SOC_PXA988_SSP
+	tristate "SoC Audio via Marvell PXA988 SSP + SQU TDMA"
+	depends on ARCH_MMP && OF
+	select SND_DMAENGINE_PCM
+	select GENERIC_ALLOCATOR
+	help
+	  Say Y if you want to add ASoC HiFi I2S audio support for Marvell
+	  PXA988/PXA986/PXA1088 SSP ports backed by Audio SRAM and SQU TDMA.
+
 config SND_PXA2XX_SOC_SPITZ
 	tristate "SoC Audio support for Sharp Zaurus SL-Cxx00"
 	depends on SND_PXA2XX_SOC && PXA_SHARP_Cxx00 && I2C

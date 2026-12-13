@@ -4,6 +4,7 @@
  */
 
 #include <linux/bits.h>
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/io.h>
 #include <linux/of.h>
@@ -16,15 +17,18 @@
 
 #include "clk.h"
 
+#define MPMU_FCCR		0x08
 #define MPMU_UART_PLL		0x14
 #define MPMU_VRCR		0x18
 #define MPMU_PLL3CR		0x1c
 #define MPMU_PLL2CR		0x34
+#define MPMU_ISCCR1		0x44
+#define MPMU_ACGR		0x1024
 
 #define APBS_PLL2_SWCR		0x104
 #define APBS_PLL3_SWCR		0x108
 
-#define MPMU_NR_CLKS		28
+#define MPMU_NR_CLKS		30
 
 struct pxa988_mpmu_clk_unit {
 	struct mmp_clk_unit unit;
@@ -45,6 +49,8 @@ struct pxa988_pll_ro {
 #define to_pxa988_pll_ro(_hw) container_of(_hw, struct pxa988_pll_ro, hw)
 
 static DEFINE_SPINLOCK(vrcr_lock);
+static DEFINE_SPINLOCK(isccr1_lock);
+static DEFINE_SPINLOCK(acgr_lock);
 
 static struct mmp_param_fixed_rate_clk fixed_rate_clks[] = {
 	{PXA988_CLK_CLK32, "clk32", NULL, 0, 32768},
@@ -81,6 +87,31 @@ static struct mmp_clk_factor_masks uart_factor_masks = {
 	.den_mask = GENMASK(12, 0),
 	.num_shift = 16,
 	.den_shift = 0,
+};
+
+static const char * const ssp1_parent_names[] = { "pll1_d2", "vctcxo" };
+
+static struct mmp_clk_factor_masks isccr1_factor_masks = {
+	.factor = 1,
+	.den_mask = GENMASK(11, 0),
+	.num_mask = GENMASK(14, 0),
+	.den_shift = 15,
+	.num_shift = 0,
+};
+
+/* Sorted ascending by output sysclk rate (Fin = vctcxo / 2 = 13 MHz). */
+static struct u32_fract isccr1_factor_tbl[] = {
+	{ .numerator = 1625, .denominator = 256 },	/* 2.048 MHz (8 kHz) */
+	{ .numerator = 3042, .denominator = 1321 },	/* 5.645 MHz (44.1 kHz) */
+	{ .numerator = 1625, .denominator = 768 },	/* 6.144 MHz (48 kHz) */
+};
+
+static const struct clk_div_table isccr1_bitclk_div_tbl[] = {
+	{ .val = 0, .div = 2 },
+	{ .val = 1, .div = 4 },
+	{ .val = 2, .div = 6 },
+	{ .val = 3, .div = 8 },
+	{ }
 };
 
 static unsigned int pxa988_pll_post_div(u32 hwval)
@@ -243,6 +274,47 @@ static void __init pxa988_mpmu_clk_init(struct device_node *np)
 				CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
 				pxa_unit->base + MPMU_VRCR, 8, 0, &vrcr_lock);
 	mmp_clk_add(unit, PXA988_CLK_VCXO_OUT, clk);
+
+	clk = clk_register_gate(NULL, "squ_clk", NULL, CLK_IGNORE_UNUSED,
+				pxa_unit->base + MPMU_ACGR, 30, 0, &acgr_lock);
+	mmp_clk_add(unit, PXA988_CLK_SQU, clk);
+
+	clk = clk_register_mux(NULL, "ssp1_mux", ssp1_parent_names,
+			       ARRAY_SIZE(ssp1_parent_names),
+			       CLK_SET_RATE_PARENT,
+			       pxa_unit->base + MPMU_FCCR, 28, 1, 0,
+			       &isccr1_lock);
+	if (!IS_ERR(clk)) {
+		struct clk *vctcxo = __clk_lookup("vctcxo");
+
+		if (vctcxo)
+			clk_set_parent(clk, vctcxo);
+	}
+	clk_register_fixed_factor(NULL, "isccr1_pll_d2", "ssp1_mux",
+				  CLK_SET_RATE_PARENT, 1, 2);
+	clk_register_gate(NULL, "isccr1_base", "isccr1_pll_d2",
+			  CLK_SET_RATE_PARENT,
+			  pxa_unit->base + MPMU_ISCCR1, 30, 0, &isccr1_lock);
+	clk_register_gate(NULL, "isccr1_sysclk", "isccr1_base",
+			  CLK_SET_RATE_PARENT,
+			  pxa_unit->base + MPMU_ISCCR1, 31, 0, &isccr1_lock);
+	clk = mmp_clk_register_factor("isccr1_mn_div", "isccr1_sysclk",
+				      CLK_SET_RATE_PARENT,
+				      pxa_unit->base + MPMU_ISCCR1,
+				      &isccr1_factor_masks, isccr1_factor_tbl,
+				      ARRAY_SIZE(isccr1_factor_tbl),
+				      &isccr1_lock);
+	clk_register_gate(NULL, "isccr1_bitclk_en", "isccr1_mn_div",
+			  CLK_SET_RATE_PARENT,
+			  pxa_unit->base + MPMU_ISCCR1, 29, 0, &isccr1_lock);
+	clk = clk_register_divider_table(NULL, "isccr1", "isccr1_bitclk_en",
+					 CLK_SET_RATE_PARENT,
+					 pxa_unit->base + MPMU_ISCCR1, 27, 2,
+					 0, isccr1_bitclk_div_tbl,
+					 &isccr1_lock);
+	if (!IS_ERR(clk))
+		clk_set_rate(clk, clk_round_rate(clk, 1411200));
+	mmp_clk_add(unit, PXA988_CLK_ISCCR1, clk);
 
 	pxa988_register_pll_ro(unit, PXA988_CLK_PLL2_VCO, "pll2_vco",
 			       "vctcxo", &pxa988_pll_vco_ro_ops,

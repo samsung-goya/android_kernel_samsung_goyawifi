@@ -317,6 +317,33 @@
 		reset-gpios = <&gpio 51 GPIO_ACTIVE_LOW>;
 		post-power-on-delay-ms = <100>;
 	};
+
+	sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "Samsung Goya Audio";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&sound_cpu>;
+		simple-audio-card,frame-master = <&sound_cpu>;
+		simple-audio-card,aux-devs = <&pmic_headset>;
+		simple-audio-card,widgets =
+			"Speaker", "Speaker",
+			"Headphone", "Headphone",
+			"Microphone", "Main Mic",
+			"Microphone", "Headset Mic";
+		simple-audio-card,routing =
+			"Speaker", "SPK",
+			"Headphone", "HP",
+			"AMIC1", "Main Mic",
+			"EXTMIC", "Headset Mic";
+
+		sound_cpu: simple-audio-card,cpu {
+			sound-dai = <&ssp1>;
+		};
+
+		sound_codec: simple-audio-card,codec {
+			sound-dai = <&audio_codec>;
+		};
+	};
 };
 
 &pmx {
@@ -544,6 +571,30 @@
 			GPIO51 AF0
 		>;
 		MFP_PULL_FLOAT;
+	};
+
+	ssp1_pins: ssp1-pins {
+		pinctrl-single,pins = <
+			GPIO21 AF1
+			GPIO22 AF1
+			GPIO23 AF1
+			GPIO24 AF1
+		>;
+		MFP_DEFAULT;
+	};
+
+	codec_int_pins: codec-int-pins {
+		pinctrl-single,pins = <
+			GPIO124 AF0
+		>;
+		MFP_PULL_UP;
+	};
+
+	headset_gdet_pins: headset-gdet-pins {
+		pinctrl-single,pins = <
+			GPIO97 AF0
+		>;
+		MFP_PULL_UP;
 	};
 };
 
@@ -789,6 +840,36 @@
 			#io-channel-cells = <1>;
 			marvell,gpadc2-bias-ua = <31>;
 		};
+
+		pmic_headset: headset {
+			compatible = "marvell,88pm822-headset";
+			pinctrl-names = "default";
+			pinctrl-0 = <&headset_gdet_pins>;
+			com-det-gpios = <&gpio 97 GPIO_ACTIVE_LOW>;
+			micbias-supply = <&ldo14>;
+			io-channels = <&pmic_gpadc 7>;
+			io-channel-names = "mic-det";
+			marvell,headset-mic-min-mv = <342>;
+			marvell,headset-mic-max-mv = <1399>;
+			marvell,button-thresholds-mv = <60 120 280>;
+			marvell,button-release-mv = <320>;
+		};
+	};
+
+	codec_mfd: pmic@38 {
+		compatible = "marvell,88pm805";
+		reg = <0x38>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&codec_int_pins>;
+		interrupt-parent = <&gpio>;
+		interrupts = <124 IRQ_TYPE_EDGE_FALLING>;
+
+		audio_codec: codec {
+			compatible = "marvell,88pm805-codec";
+			marvell,pmic = <&pmic>;
+			micbias-supply = <&ldo14>;
+			#sound-dai-cells = <0>;
+		};
 	};
 };
 
@@ -869,4 +950,10 @@
 
 &dsi_out {
 	remote-endpoint = <&vx5b3d_in>;
+};
+
+&ssp1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&ssp1_pins>;
+	status = "okay";
 };

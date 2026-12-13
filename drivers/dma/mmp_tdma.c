@@ -503,6 +503,13 @@ static int mmp_tdma_terminate_all(struct dma_chan *chan)
 	return 0;
 }
 
+static void mmp_tdma_synchronize(struct dma_chan *chan)
+{
+	struct mmp_tdma_chan *tdmac = to_mmp_tdma_chan(chan);
+
+	tasklet_kill(&tdmac->tasklet);
+}
+
 static int mmp_tdma_config(struct dma_chan *chan,
 			   struct dma_slave_config *dmaengine_cfg)
 {
@@ -537,6 +544,11 @@ static enum dma_status mmp_tdma_tx_status(struct dma_chan *chan,
 			dma_cookie_t cookie, struct dma_tx_state *txstate)
 {
 	struct mmp_tdma_chan *tdmac = to_mmp_tdma_chan(chan);
+
+	if (!tdmac->desc_arr) {
+		dma_set_tx_state(txstate, chan->completed_cookie, chan->cookie, 0);
+		return DMA_COMPLETE;
+	}
 
 	tdmac->pos = mmp_tdma_get_pos(tdmac);
 	dma_set_tx_state(txstate, chan->completed_cookie, chan->cookie,
@@ -661,10 +673,9 @@ static int mmp_tdma_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&tdev->device.channels);
 
 	pool = of_gen_pool_get(pdev->dev.of_node, "asram", 0);
-	if (!pool) {
-		dev_err(&pdev->dev, "asram pool not available\n");
-		return -ENOMEM;
-	}
+	if (!pool)
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+				     "asram pool not available\n");
 
 	if (irq_num != chan_num) {
 		irq = platform_get_irq(pdev, 0);
@@ -696,6 +707,7 @@ static int mmp_tdma_probe(struct platform_device *pdev)
 	tdev->device.device_pause = mmp_tdma_pause_chan;
 	tdev->device.device_resume = mmp_tdma_resume_chan;
 	tdev->device.device_terminate_all = mmp_tdma_terminate_all;
+	tdev->device.device_synchronize = mmp_tdma_synchronize;
 	tdev->device.copy_align = DMAENGINE_ALIGN_8_BYTES;
 
 	tdev->device.directions = BIT(DMA_DEV_TO_MEM) | BIT(DMA_MEM_TO_DEV);

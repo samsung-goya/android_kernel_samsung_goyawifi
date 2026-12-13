@@ -30,6 +30,8 @@
 #define PXA988_CLK_PLL3_VCO		25
 #define PXA988_CLK_PLL3			26
 #define PXA988_CLK_PLL3P		27
+#define PXA988_CLK_SQU			28
+#define PXA988_CLK_ISCCR1		29
 
 /* APBC clocks & resets */
 #define PXA988_CLK_UART0		1

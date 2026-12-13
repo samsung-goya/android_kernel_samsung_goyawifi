@@ -79,6 +79,7 @@
 #define PM800_GPADC2_INT_ENA3		(1 << 2)
 #define PM800_GPADC3_INT_ENA3		(1 << 3)
 #define PM800_GPADC4_INT_ENA3		(1 << 4)
+#define PM822_HS_DET_INT_ENA3		(1 << 5)
 
 #define PM800_INT_ENA_4		(0x0C)
 #define PM800_GPIO0_INT_ENA4		(1 << 0)
@@ -112,6 +113,7 @@ enum {
 	PM800_IRQ_GPIO2,	/*EN4b2 */
 	PM800_IRQ_GPIO3,	/*EN4b3 */
 	PM800_IRQ_GPIO4,	/*EN4b4 *//*19 */
+	PM822_IRQ_HS_DET,	/*EN3b5 (88PM822) *//*20 */
 	PM800_MAX_IRQ,
 };
 
@@ -172,6 +174,21 @@ static const struct mfd_cell pm822_gpadc_devs[] = {
 	{
 	 .name = "88pm822-gpadc",
 	 .of_compatible = "marvell,88pm822-gpadc",
+	 .id = -1,
+	},
+};
+
+static const struct resource pm822_headset_resources[] = {
+	DEFINE_RES_IRQ_NAMED(PM822_IRQ_HS_DET, "headset"),
+	DEFINE_RES_IRQ_NAMED(PM800_IRQ_GPADC4, "mic"),
+};
+
+static const struct mfd_cell pm822_headset_devs[] = {
+	{
+	 .name = "88pm822-headset",
+	 .of_compatible = "marvell,88pm822-headset",
+	 .num_resources = ARRAY_SIZE(pm822_headset_resources),
+	 .resources = pm822_headset_resources,
 	 .id = -1,
 	},
 };
@@ -254,6 +271,10 @@ static const struct regmap_irq pm800_irqs[] = {
 	[PM800_IRQ_GPIO4] = {
 		.reg_offset = 3,
 		.mask = PM800_GPIO4_INT_ENA4,
+	},
+	[PM822_IRQ_HS_DET] = {
+		.reg_offset = 2,
+		.mask = PM822_HS_DET_INT_ENA3,
 	},
 };
 
@@ -431,9 +452,25 @@ static int pm822_hw_init(struct pm80x_chip *chip)
 	if (ret < 0)
 		return ret;
 
+	/*
+	 * Lock both 32 kHz oscillators before enabling LOW_POWER2 low-jitter
+	 * XO outputs so external audio codecs (88PM805) receive a stable clock
+	 * even after a cold power-off.
+	 */
+	ret = regmap_clear_bits(chip->regmap, PM822_OSC_CTRL1, BIT(1));
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_clear_bits(chip->regmap, PM822_OSC_CTRL6, BIT(1));
+	if (ret < 0)
+		return ret;
+
+	msleep(20);
+
 	ret = regmap_write(chip->regmap, PM800_LOW_POWER2, 0x30);
 	if (ret < 0)
 		return ret;
+	usleep_range(2000, 4000);
 
 	ret = regmap_set_bits(chip->regmap, PM800_RTC_CONTROL, BIT(7));
 	if (ret < 0)
@@ -676,7 +713,15 @@ static int device_800_init(struct pm80x_chip *chip,
 				      NULL);
 		if (ret) {
 			dev_err(chip->dev, "Failed to add gpadc subdev\n");
-			goto out;
+			goto out_dev;
+		}
+
+		ret = mfd_add_devices(chip->dev, 0, pm822_headset_devs,
+				      ARRAY_SIZE(pm822_headset_devs), NULL, 0,
+				      regmap_irq_get_domain(chip->irq_data));
+		if (ret) {
+			dev_err(chip->dev, "Failed to add headset subdev\n");
+			goto out_dev;
 		}
 	}
 

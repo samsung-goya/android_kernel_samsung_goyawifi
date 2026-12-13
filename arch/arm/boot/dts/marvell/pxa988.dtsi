@@ -54,6 +54,11 @@
 			power-domains = <&apmu PXA988_POWER_DOMAIN_GPU>;
 		};
 
+		asram: sram@d1004000 {
+			compatible = "mmio-sram";
+			reg = <0xd1004000 0xaa00>;
+		};
+
 		scu: scu@d1dfe000 {
 			compatible = "arm,cortex-a9-scu";
 			reg = <0xd1dfe000 0x100>;
@@ -346,6 +351,30 @@
 				clocks = <&apmu PXA988_CLK_SDH2>,
 					 <&apmu PXA988_CLK_SDH_AXI>;
 				clock-names = "io", "core";
+				status = "disabled";
+			};
+
+			squ: dma-controller@a0800 {
+				compatible = "marvell,pxa910-squ";
+				reg = <0xa0800 0x100>;
+				interrupts = <GIC_SPI 46 IRQ_TYPE_LEVEL_HIGH>;
+				#dma-cells = <1>;
+				asram = <&asram>;
+			};
+
+			ssp1: ssp@a0c00 {
+				compatible = "marvell,pxa988-ssp-dai";
+				reg = <0xa0c00 0x90>;
+				interrupts = <GIC_SPI 2 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&apbc PXA988_CLK_SSP1>,
+					 <&mpmu PXA988_CLK_ISCCR1>,
+					 <&mpmu PXA988_CLK_SQU>;
+				clock-names = "apbc", "isccr", "squ";
+				resets = <&apbc PXA988_CLK_SSP1>;
+				dmas = <&squ 1>, <&squ 0>;
+				dma-names = "rx", "tx";
+				asram = <&asram>;
+				#sound-dai-cells = <0>;
 				status = "disabled";
 			};
 		};

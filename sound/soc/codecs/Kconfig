@@ -381,6 +381,20 @@ config SND_SOC_ALL_CODECS
 
 	  If unsure select "N".
 
+config SND_SOC_88PM805
+	tristate "Marvell 88PM805 audio codec"
+	depends on MFD_88PM805
+	help
+	  Say Y or M here to enable ASoC support for the Marvell 88PM805
+	  audio codec and optional companion 88PM822 Class-D speaker amp.
+
+config SND_SOC_88PM822_HEADSET
+	tristate "Marvell 88PM822 headset jack and button detection"
+	depends on MFD_88PM800 && IIO
+	help
+	  Say Y or M here to enable ASoC jack and inline button detection
+	  for the Marvell 88PM822 PMIC.
+
 config SND_SOC_88PM860X
 	tristate
 	depends on MFD_88PM860X

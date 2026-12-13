@@ -26,6 +26,7 @@
 #include <linux/irq.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/88pm80x.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/delay.h>
 
@@ -67,6 +68,7 @@ static struct resource codec_resources[] = {
 static const struct mfd_cell codec_devs[] = {
 	{
 	 .name = "88pm80x-codec",
+	 .of_compatible = "marvell,88pm805-codec",
 	 .num_resources = ARRAY_SIZE(codec_resources),
 	 .resources = &codec_resources[0],
 	 .id = -1,
@@ -160,7 +162,8 @@ out:
 
 static void device_irq_exit_805(struct pm80x_chip *chip)
 {
-	regmap_del_irq_chip(chip->irq, chip->irq_data);
+	if (chip->irq_data)
+		regmap_del_irq_chip(chip->irq, chip->irq_data);
 }
 
 static const struct regmap_irq_chip pm805_irq_chip = {
@@ -187,14 +190,15 @@ static int device_805_init(struct pm80x_chip *chip)
 	chip->regmap_irq_chip = &pm805_irq_chip;
 
 	ret = device_irq_init_805(chip);
-	if (ret < 0) {
-		dev_err(chip->dev, "Failed to init pm805 irq!\n");
-		goto out_irq_init;
-	}
+	if (ret < 0)
+		dev_warn(chip->dev,
+			 "Failed to init pm805 irq (%d), continuing without codec IRQs\n",
+			 ret);
 
 	ret = mfd_add_devices(chip->dev, 0, &codec_devs[0],
-			      ARRAY_SIZE(codec_devs), &codec_resources[0], 0,
-			      NULL);
+			      ARRAY_SIZE(codec_devs), NULL, 0,
+			      chip->irq_data ?
+			      regmap_irq_get_domain(chip->irq_data) : NULL);
 	if (ret < 0) {
 		dev_err(chip->dev, "Failed to add codec subdev\n");
 		goto out_codec;
@@ -205,7 +209,6 @@ static int device_805_init(struct pm80x_chip *chip)
 
 out_codec:
 	device_irq_exit_805(chip);
-out_irq_init:
 	return ret;
 }
 
@@ -232,6 +235,8 @@ static int pm805_probe(struct i2c_client *client)
 	if (pdata && pdata->plat_config)
 		pdata->plat_config(chip, pdata);
 
+	return 0;
+
 err_805_init:
 	pm80x_deinit();
 out_init:
@@ -248,9 +253,16 @@ static void pm805_remove(struct i2c_client *client)
 	pm80x_deinit();
 }
 
+static const struct of_device_id pm805_of_match[] = {
+	{ .compatible = "marvell,88pm805" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, pm805_of_match);
+
 static struct i2c_driver pm805_driver = {
 	.driver = {
 		.name = "88PM805",
+		.of_match_table = pm805_of_match,
 		.pm = pm_sleep_ptr(&pm80x_pm_ops),
 		},
 	.probe = pm805_probe,

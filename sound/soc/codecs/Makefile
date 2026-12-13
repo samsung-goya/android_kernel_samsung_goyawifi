@@ -442,6 +442,10 @@ snd-soc-tas2780-y := tas2780.o
 # Mux
 snd-soc-simple-mux-y := simple-mux.o
 
+snd-soc-88pm805-y := 88pm805-codec.o
+snd-soc-88pm822-headset-y := 88pm822-headset.o
+obj-$(CONFIG_SND_SOC_88PM805)	+= snd-soc-88pm805.o
+obj-$(CONFIG_SND_SOC_88PM822_HEADSET)	+= snd-soc-88pm822-headset.o
 obj-$(CONFIG_SND_SOC_88PM860X)	+= snd-soc-88pm860x.o
 obj-$(CONFIG_SND_SOC_AB8500_CODEC)	+= snd-soc-ab8500-codec.o
 obj-$(CONFIG_SND_SOC_AC97_CODEC)	+= snd-soc-ac97.o
