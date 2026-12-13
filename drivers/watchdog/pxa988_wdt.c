@@ -274,7 +274,17 @@ static int pxa988_wdt_probe(struct platform_device *pdev)
 	watchdog_init_timeout(&wdt->wdd, 0, dev);
 
 	pxa988_wdt_enable_clk(wdt);
-	pxa988_wdt_stop(&wdt->wdd);
+
+	/*
+	 * Arm at probe: the core keeps pinging until userspace opens
+	 * /dev/watchdog, so a hard CPU/bus hang resets the board.
+	 */
+	if (of_property_read_bool(dev->of_node, "marvell,always-on")) {
+		pxa988_wdt_start(&wdt->wdd);
+		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+	} else {
+		pxa988_wdt_stop(&wdt->wdd);
+	}
 
 	wdt->reboot_nb.notifier_call = pxa988_wdt_reboot_notify;
 	ret = devm_register_reboot_notifier(dev, &wdt->reboot_nb);

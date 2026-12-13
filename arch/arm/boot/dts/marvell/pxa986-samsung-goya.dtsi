@@ -973,6 +973,11 @@
 	status = "okay";
 };
 
+&wdt {
+	marvell,always-on;
+	timeout-sec = <20>;
+};
+
 &sdh2 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&sdh2_pins>;
