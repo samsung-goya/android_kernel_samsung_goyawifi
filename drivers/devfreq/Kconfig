@@ -161,6 +161,16 @@ config ARM_SUN8I_A33_MBUS_DEVFREQ
 	  This adds the DEVFREQ driver for the MBUS controller in some
 	  Allwinner sun8i (A33 through H3) and sun50i (A64 and H5) SoCs.
 
+config ARM_PXA988_DDR_DEVFREQ
+	tristate "Marvell PXA988/PXA986 DDR/AXI DEVFREQ Driver"
+	depends on ARCH_MMP || COMPILE_TEST
+	depends on COMMON_CLK
+	select DEVFREQ_GOV_PASSIVE
+	help
+	  This adds the DEVFREQ driver for Marvell PXA988/PXA986 DDR/AXI
+	  dynamic frequency scaling, tracking CPUFreq via the passive governor
+	  and coordinating VCC_MAIN voltage through the regulator framework.
+
 source "drivers/devfreq/event/Kconfig"
 
 endif # PM_DEVFREQ

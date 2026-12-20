@@ -12,10 +12,16 @@
 #include <linux/device.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pm_domain.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 
 #include <dt-bindings/power/marvell,pxa988-power.h>
+
+#define PXA988_VCC_MAIN_VL0_UV	1025000
+#define PXA988_VCC_MAIN_VL2_UV	1100000
+#define PXA988_VCC_MAIN_MAX_UV	1400000
 
 /* VPU, GPU, ISP; shared by all islands, serialized by the regmap lock */
 #define APMU_PWR_CTRL_REG	0xd8
@@ -38,12 +44,17 @@ struct pxa988_pd_ctrl {
 	struct genpd_onecell_data onecell_data;
 	struct regmap *base;
 	struct device *dev;
+	struct regulator *vcc_main;
+	struct mutex vcc_lock; /* Serializes vcc_main active_mask votes */
+	unsigned long vcc_active_mask;
 };
 
 struct pxa988_pd_data {
 	u32 reg_clk_res_ctrl;
 	u32 pwr_state;
 	u32 hw_mode;
+	u32 min_uv;
+	u8 id;
 	bool keep_on;
 };
 
@@ -63,6 +74,29 @@ static inline bool pxa988_pd_is_on(struct pxa988_pd *pd)
 				pd->data.pwr_state);
 }
 
+static int pxa988_pd_vcc_vote(struct pxa988_pd *pd, bool enable)
+{
+	struct pxa988_pd_ctrl *ctrl = pd->ctrl;
+	int min_uv, ret = 0;
+
+	if (!ctrl->vcc_main || !pd->data.min_uv)
+		return 0;
+
+	mutex_lock(&ctrl->vcc_lock);
+	if (enable)
+		ctrl->vcc_active_mask |= BIT(pd->data.id);
+	else
+		ctrl->vcc_active_mask &= ~BIT(pd->data.id);
+
+	min_uv = ctrl->vcc_active_mask ? PXA988_VCC_MAIN_VL2_UV :
+					 PXA988_VCC_MAIN_VL0_UV;
+	ret = regulator_set_voltage(ctrl->vcc_main, min_uv,
+				    PXA988_VCC_MAIN_MAX_UV);
+	mutex_unlock(&ctrl->vcc_lock);
+
+	return ret;
+}
+
 static int pxa988_pd_power_on(struct generic_pm_domain *genpd)
 {
 	struct pxa988_pd *pd = to_pxa988_pd(genpd);
@@ -70,6 +104,13 @@ static int pxa988_pd_power_on(struct generic_pm_domain *genpd)
 	struct pxa988_pd_ctrl *ctrl = pd->ctrl;
 	unsigned int status;
 	int ret;
+
+	ret = pxa988_pd_vcc_vote(pd, true);
+	if (ret) {
+		dev_err(ctrl->dev, "failed to raise vcc_main for '%s': %d\n",
+			pd->genpd.name, ret);
+		return ret;
+	}
 
 	regmap_set_bits(ctrl->base, data->reg_clk_res_ctrl, data->hw_mode);
 	regmap_write(ctrl->base, APMU_PWR_BLK_TMR_REG, PWR_BLK_TMR_DEFAULT);
@@ -79,9 +120,11 @@ static int pxa988_pd_power_on(struct generic_pm_domain *genpd)
 				       status & data->pwr_state,
 				       POWER_POLL_SLEEP_US,
 				       POWER_ON_LATENCY_US + POWER_POLL_TIMEOUT_US);
-	if (ret == -ETIMEDOUT)
+	if (ret == -ETIMEDOUT) {
 		dev_err(ctrl->dev, "timed out powering on domain '%s'\n",
 			pd->genpd.name);
+		pxa988_pd_vcc_vote(pd, false);
+	}
 
 	return ret;
 }
@@ -106,7 +149,11 @@ static int pxa988_pd_power_off(struct generic_pm_domain *genpd)
 		return ret;
 	}
 
-	return regmap_clear_bits(ctrl->base, data->reg_clk_res_ctrl, data->hw_mode);
+	ret = regmap_clear_bits(ctrl->base, data->reg_clk_res_ctrl, data->hw_mode);
+	if (!ret)
+		pxa988_pd_vcc_vote(pd, false);
+
+	return ret;
 }
 
 /* No separately switchable DSI island is known on PXA988; keep it a stub. */
@@ -115,12 +162,14 @@ static int pxa988_dsi_nop(struct generic_pm_domain *genpd)
 	return 0;
 }
 
-#define DOMAIN(_id, _name, ctrl, mode, state) \
+#define DOMAIN(_id, _name, ctrl, mode, state, _min_uv) \
 	[_id] = { \
 		.data = { \
+			.id = _id, \
 			.reg_clk_res_ctrl = ctrl, \
 			.hw_mode = BIT(mode), \
 			.pwr_state = BIT(state), \
+			.min_uv = _min_uv, \
 		}, \
 		.genpd = { \
 			.name = _name, \
@@ -130,9 +179,9 @@ static int pxa988_dsi_nop(struct generic_pm_domain *genpd)
 	}
 
 static struct pxa988_pd domains[NR_DOMAINS] = {
-	DOMAIN(PXA988_POWER_DOMAIN_GPU, "gpu", 0xcc, 11, 0),
-	DOMAIN(PXA988_POWER_DOMAIN_VPU, "vpu", 0xa4, 19, 2),
-	DOMAIN(PXA988_POWER_DOMAIN_ISP, "isp", 0x38, 15, 4),
+	DOMAIN(PXA988_POWER_DOMAIN_GPU, "gpu", 0xcc, 11, 0, PXA988_VCC_MAIN_VL2_UV),
+	DOMAIN(PXA988_POWER_DOMAIN_VPU, "vpu", 0xa4, 19, 2, PXA988_VCC_MAIN_VL2_UV),
+	DOMAIN(PXA988_POWER_DOMAIN_ISP, "isp", 0x38, 15, 4, 0),
 	[PXA988_POWER_DOMAIN_DSI] = {
 		.genpd = {
 			.name = "dsi",
@@ -200,6 +249,11 @@ static int pxa988_pd_init(struct pxa988_pd_ctrl *ctrl, int id, struct device *de
 	return 0;
 }
 
+static void pxa988_pd_regulator_disable(void *data)
+{
+	regulator_disable(data);
+}
+
 static int pxa988_pd_probe(struct auxiliary_device *auxdev,
 			   const struct auxiliary_device_id *aux_id)
 {
@@ -211,11 +265,29 @@ static int pxa988_pd_probe(struct auxiliary_device *auxdev,
 	if (!ctrl)
 		return -ENOMEM;
 
+	mutex_init(&ctrl->vcc_lock);
 	auxiliary_set_drvdata(auxdev, ctrl);
 
 	ctrl->base = syscon_node_to_regmap(dev->parent->of_node);
 	if (IS_ERR(ctrl->base))
 		return dev_err_probe(dev, PTR_ERR(ctrl->base), "no regmap available\n");
+
+	ctrl->vcc_main = devm_regulator_get_optional(dev->parent, "vcc-main");
+	if (IS_ERR(ctrl->vcc_main)) {
+		if (PTR_ERR(ctrl->vcc_main) == -ENODEV)
+			ctrl->vcc_main = NULL;
+		else
+			return dev_err_probe(dev, PTR_ERR(ctrl->vcc_main),
+					     "failed to get vcc-main regulator\n");
+	} else {
+		ret = regulator_enable(ctrl->vcc_main);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, pxa988_pd_regulator_disable,
+					       ctrl->vcc_main);
+		if (ret)
+			return ret;
+	}
 
 	ctrl->dev = dev;
 	ctrl->onecell_data.domains = ctrl->domains;

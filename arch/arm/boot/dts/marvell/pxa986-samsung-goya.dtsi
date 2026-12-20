@@ -637,6 +637,14 @@
 		>;
 		MFP_PULL_UP;
 	};
+
+	dvc_pins: dvc-pins {
+		pinctrl-single,pins = <
+			GPIO43 AF6
+			GPIO44 AF6
+		>;
+		MFP_PULL_FLOAT;
+	};
 };
 
 &twsi0 {
@@ -1040,6 +1048,38 @@
 	status = "okay";
 };
 
+&dvc {
+	pinctrl-names = "dvc";
+	pinctrl-0 = <&dvc_pins>;
+	regulator-name = "vcc_main_dvc";
+	regulator-min-microvolt = <1025000>;
+	regulator-max-microvolt = <1400000>;
+	regulator-boot-on;
+	regulator-always-on;
+	marvell,pmic = <&pmic>;
+	marvell,dvc-pin-swapped;
+	marvell,cp-min-vl = <2>;
+	status = "okay";
+};
+
+&cpu0 {
+	cpu-supply = <&dvc>;
+};
+
+&apmu {
+	vcc-main-supply = <&dvc>;
+};
+
+&ddr {
+	vcc-main-supply = <&dvc>;
+	status = "okay";
+};
+
+&thermal {
+	marvell,board-thermal-zone = "board-thermal";
+	marvell,ambient-thermal-zone = "88pm822-battery";
+};
+
 / {
 	board_thermistor: thermal-sensor {
 		compatible = "generic-adc-thermal";
@@ -1161,6 +1201,18 @@
 					type = "critical";
 				};
 			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map1 {
+					trip = <&soc_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
 		};
 
 		board-thermal {
@@ -1179,6 +1231,13 @@
 					temperature = <60000>;
 					hysteresis = <2000>;
 					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&board_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};

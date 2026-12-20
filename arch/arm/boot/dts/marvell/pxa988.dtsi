@@ -21,13 +21,66 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a9";
 			reg = <0>;
+			clocks = <&apmu PXA988_CLK_CPU>;
+			clock-latency = <100000>;
+			operating-points-v2 = <&cpu0_opp_table>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a9";
 			reg = <1>;
+			clocks = <&apmu PXA988_CLK_CPU>;
+			clock-latency = <100000>;
+			operating-points-v2 = <&cpu0_opp_table>;
 		};
+	};
+
+	cpu0_opp_table: opp-table-cpu {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-312000000 {
+			opp-hz = /bits/ 64 <312000000>;
+			opp-microvolt = <1025000 1025000 1400000>;
+		};
+
+		opp-624000000 {
+			opp-hz = /bits/ 64 <624000000>;
+			opp-microvolt = <1025000 1025000 1400000>;
+		};
+
+		opp-1066000000 {
+			opp-hz = /bits/ 64 <1066000000>;
+			opp-microvolt = <1100000 1100000 1400000>;
+		};
+
+		opp-1205000000 {
+			opp-hz = /bits/ 64 <1205000000>;
+			opp-microvolt = <1187500 1187500 1400000>;
+		};
+	};
+
+	ddr_opp_table: opp-table-ddr {
+		compatible = "operating-points-v2";
+
+		ddr_opp_312: opp-312000000 {
+			opp-hz = /bits/ 64 <312000000>;
+			opp-microvolt = <1025000 1025000 1400000>;
+		};
+
+		ddr_opp_533: opp-533000000 {
+			opp-hz = /bits/ 64 <533000000>;
+			opp-microvolt = <1187500 1187500 1400000>;
+		};
+	};
+
+	ddr: ddr-devfreq {
+		compatible = "marvell,pxa988-ddr";
+		clocks = <&apmu PXA988_CLK_DDR>;
+		operating-points-v2 = <&ddr_opp_table>;
+		status = "disabled";
 	};
 
 	soc {
@@ -52,6 +105,7 @@
 				 <&apmu PXA988_CLK_GC_ACLK>;
 			clock-names = "core", "bus";
 			power-domains = <&apmu PXA988_POWER_DOMAIN_GPU>;
+			#cooling-cells = <2>;
 		};
 
 		asram: sram@d1004000 {
@@ -246,6 +300,14 @@
 				#clock-cells = <1>;
 			};
 
+			dvc: regulator@52000 {
+				compatible = "marvell,pxa988-dvc";
+				reg = <0x52000 0x60>;
+				clocks = <&apmu PXA988_CLK_GEU>;
+				marvell,geu = <&geu>;
+				status = "disabled";
+			};
+
 			wdt: watchdog@80000 {
 				compatible = "marvell,pxa988-wdt";
 				reg = <0x80000 0x100>;
@@ -260,6 +322,10 @@
 			#size-cells = <1>;
 			ranges = <0x0 0xd4200000 0x00200000>;
 
+			geu: efuse@1400 {
+				reg = <0x1400 0x40>;
+			};
+
 			wakeupgen: interrupt-controller@82000 {
 				compatible = "marvell,pxa988-wakeupgen";
 				reg = <0x82000 0x300>;
@@ -271,6 +337,11 @@
 				reg = <0x82800 0x1000>;
 				#clock-cells = <1>;
 				#power-domain-cells = <1>;
+			};
+
+			ciu: system-controller@82c00 {
+				compatible = "marvell,pxa988-ciu", "syscon";
+				reg = <0x82c00 0x100>;
 			};
 
 			usbphy: phy@7000 {

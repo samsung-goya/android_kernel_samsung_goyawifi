@@ -85,6 +85,14 @@ config REGULATOR_88PM800
 	  It's suitable to support PXA988 chips to control VCC_MAIN and
 	  various voltages.
 
+config REGULATOR_PXA988_DVC
+	tristate "Marvell PXA988/PXA986 Hardware DVC regulator"
+	depends on ARCH_MMP && MFD_88PM800
+	help
+	  This driver controls the Marvell PXA988/PXA986 MPMU hardware Dynamic
+	  Voltage Control (DVC) state machine and 88PM800/88PM822 BUCK1 levels
+	  using GEU silicon speed-bin fuses, exposing VCC_MAIN as a regulator.
+
 config REGULATOR_88PM8607
 	tristate "Marvell 88PM8607 Power regulators"
 	depends on MFD_88PM860X=y

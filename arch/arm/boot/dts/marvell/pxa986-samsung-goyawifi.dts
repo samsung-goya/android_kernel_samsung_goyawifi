@@ -27,3 +27,8 @@
 	/delete-property/ regulator-boot-on;
 	/delete-property/ regulator-always-on;
 };
+
+/* Wi-Fi-only variant keeps CP in reset; allow VCC_MAIN to drop to VL0. */
+&dvc {
+	marvell,cp-min-vl = <0>;
+};

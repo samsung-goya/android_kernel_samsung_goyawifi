@@ -51,6 +51,7 @@ struct pxa988_pll_ro {
 static DEFINE_SPINLOCK(vrcr_lock);
 static DEFINE_SPINLOCK(isccr1_lock);
 static DEFINE_SPINLOCK(acgr_lock);
+DEFINE_SPINLOCK(pxa988_fccr_lock);
 
 static struct mmp_param_fixed_rate_clk fixed_rate_clks[] = {
 	{PXA988_CLK_CLK32, "clk32", NULL, 0, 32768},
@@ -283,7 +284,7 @@ static void __init pxa988_mpmu_clk_init(struct device_node *np)
 			       ARRAY_SIZE(ssp1_parent_names),
 			       CLK_SET_RATE_PARENT,
 			       pxa_unit->base + MPMU_FCCR, 28, 1, 0,
-			       &isccr1_lock);
+			       &pxa988_fccr_lock);
 	if (!IS_ERR(clk)) {
 		struct clk *vctcxo = __clk_lookup("vctcxo");
 

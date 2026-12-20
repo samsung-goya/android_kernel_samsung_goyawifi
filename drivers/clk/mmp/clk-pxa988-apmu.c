@@ -7,17 +7,21 @@
 #include <linux/bits.h>
 #include <linux/clk-provider.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/units.h>
 
 #include <dt-bindings/clock/marvell,pxa988.h>
 
 #include "clk.h"
 
+#define APMU_CP_CCR		0x000
+#define APMU_CCR		0x004
 #define APMU_CCSR		0x00c
 #define APMU_CLK_GATE_CTRL	0x040
 #define APMU_DSI1		0x044
@@ -28,28 +32,81 @@
 #define APMU_USB		0x05c
 #define APMU_GEU		0x068
 #define APMU_CCIC_DBG		0x088
+#define APMU_DEBUG		0x088
+#define APMU_IMR		0x098
+#define APMU_ISR		0x0a0
 #define APMU_VPU		0x0a4
+#define APMU_MC_HW_SLP_TYPE	0x0b0
 #define APMU_PLL_SEL_STATUS	0x0c4
 #define APMU_GC			0x0cc
 #define APMU_SDH2		0x0e0
 #define APMU_GC2D		0x0f4
+#define APMU_CC2R		0x100
 #define APMU_CC2SR		0x104
 
-#define APMU_NR_CLKS		23
+#define MPMU_FCCR		0x008
+#define MPMU_PLL3CR		0x01c
+#define MPMU_FCCR_AXI0_BIT	BIT(19)
+#define MPMU_FCCR_DDR_MASK	GENMASK(24, 23)
+#define MPMU_FCCR_DDR_SHIFT	23
+#define MPMU_FCCR_AXI1_BIT	BIT(25)
+#define MPMU_FCCR_MOH_MASK	GENMASK(31, 29)
+#define MPMU_FCCR_MOH_SHIFT	29
+#define MPMU_PLL3CR_1248_SEL	BIT(18)
+
+#define CIU_CPU_CONF_SRAM_0	0x0c8
+#define CIU_CPU_CONF_SRAM_1	0x0cc
+
+#define APMU_CCR_CORE_DIV_MASK	GENMASK(2, 0)
+#define APMU_CCR_PD_DIV_MASK	GENMASK(5, 3)
+#define APMU_CCR_BA_DIV_MASK	GENMASK(8, 6)
+#define APMU_CCR_L2_DIV_MASK	GENMASK(11, 9)
+#define APMU_CCR_DDR_DIV_MASK	GENMASK(14, 12)
+#define APMU_CCR_DDR_DIV_SHIFT	12
+#define APMU_CCR_BUS_DIV_MASK	GENMASK(17, 15)
+#define APMU_CCR_BUS_DIV_SHIFT	15
+#define APMU_CCR_ASYNC_ALL	GENMASK(23, 18)
+#define APMU_CCR_CORE_FC_REQ	BIT(24)
+#define APMU_CCR_DDR_FC_REQ	BIT(25)
+#define APMU_CCR_BUS_FC_REQ	BIT(26)
+#define APMU_CCR_ALLOW_SPD_CHG	BIT(27)
+#define APMU_CCR_RD_ST_CLEAR	BIT(31)
+
+#define APMU_MC_TBL_IDX_MASK	GENMASK(5, 3)
+#define APMU_MC_TBL_IDX_SHIFT	3
+#define APMU_MC_TBL_FC_DIS	BIT(6)
+
+#define APMU_CCSR_CP_RD_STATUS	BIT(24)
+#define APMU_CCSR_AP_RD_STATUS	BIT(25)
+
+#define APMU_CC2R_PERI_DIV_MASK	GENMASK(2, 0)
+
+#define APMU_ISR_AP_FC_DONE	BIT(1)
+#define APMU_DEBUG_CP_HALT_MASK	BIT(3)
+#define APMU_DEBUG_CP_CLK_MASK	BIT(0)
+#define APMU_DEBUG_CA9_HALT_ACK	BIT(1)
+#define APMU_DEBUG_AP_WFI_FC	BIT(21)
+#define APMU_DEBUG_CP_WFI_FC	BIT(22)
+#define APMU_DEBUG_LCD_BLANK	BIT(27)
+
+#define APMU_NR_CLKS		24
 
 struct pxa988_apmu_clk_unit {
 	struct mmp_clk_unit unit;
 	void __iomem *base;
 };
 
-struct pxa988_cpu_ro {
+struct pxa988_cpu_clk {
 	struct clk_hw hw;
 	void __iomem *base;
-	void __iomem *apbs;
-	bool is_twd;
+	void __iomem *mpmu;
+	void __iomem *ciu;
 };
 
-#define to_pxa988_cpu_ro(_hw) container_of(_hw, struct pxa988_cpu_ro, hw)
+#define to_pxa988_cpu_clk(_hw) container_of(_hw, struct pxa988_cpu_clk, hw)
+
+/* Serializes AP-CP frequency change handshake across CPU and DDR clocks. */
+static DEFINE_SPINLOCK(pxa988_fc_lock);
 
 static DEFINE_SPINLOCK(pll1_lock);
 static DEFINE_SPINLOCK(sdh0_lock);
@@ -148,17 +205,76 @@ static struct mmp_param_gate_clk apmu_gate_clks[] = {
 	 APMU_GEU, BIT(0) | BIT(3), BIT(0) | BIT(3), 0x0, 0, NULL},
 };
 
+struct pxa988_cpu_opp {
+	u8 parent_idx;
+	u8 ap_clk_sel;
+	u8 pclk_div;
+	u8 l2clk_div;
+	u8 pdclk_div;
+	u8 baclk_div;
+	u8 peri_div;
+	u32 l1_rtc;
+	u32 l2_rtc;
+};
+
+static const struct pxa988_cpu_opp pxa988_cpu_opps[] = {
+	{	/* 312 MHz (pll1_624 / 2) */
+		.parent_idx = 0,
+		.ap_clk_sel = 0,
+		.pclk_div = 1,
+		.l2clk_div = 0,
+		.pdclk_div = 1,
+		.baclk_div = 1,
+		.peri_div = 1,
+		.l1_rtc = 0x88888888,
+		.l2_rtc = 0x00008444,
+	},
+	{	/* 624 MHz (pll1_624 / 1) */
+		.parent_idx = 0,
+		.ap_clk_sel = 0,
+		.pclk_div = 0,
+		.l2clk_div = 1,
+		.pdclk_div = 0,
+		.baclk_div = 1,
+		.peri_div = 1,
+		.l1_rtc = 0x88888888,
+		.l2_rtc = 0x00008444,
+	},
+	{	/* 800 MHz (LPDDR400) or 1066 MHz (LPDDR533) from pll2 */
+		.parent_idx = 2,
+		.ap_clk_sel = 2,
+		.pclk_div = 0,
+		.l2clk_div = 1,
+		.pdclk_div = 0,
+		.baclk_div = 1,
+		.peri_div = 1,
+		.l1_rtc = 0x99999999,
+		.l2_rtc = 0x00009555,
+	},
+	{	/* 1205 MHz (pll3p / 1) */
+		.parent_idx = 4,
+		.ap_clk_sel = 1,
+		.pclk_div = 0,
+		.l2clk_div = 1,
+		.pdclk_div = 0,
+		.baclk_div = 1,
+		.peri_div = 1,
+		.l1_rtc = 0xAAAAAAAA,
+		.l2_rtc = 0x0000A555,
+	},
+};
+
 static u8 pxa988_cpu_get_parent(struct clk_hw *hw)
 {
-	struct pxa988_cpu_ro *cpu = to_pxa988_cpu_ro(hw);
+	struct pxa988_cpu_clk *cpu = to_pxa988_cpu_clk(hw);
 	u32 val = (readl_relaxed(cpu->base + APMU_PLL_SEL_STATUS) >> 2) & 0x3;
 
 	/*
-	 * 0: pll1_624, 1: pll1_1248 (or pll3p if APBS+0x108 bit 18 is set),
+	 * 0: pll1_624, 1: pll1_1248 (or pll3p if MPMU_PLL3CR bit 18 is set),
 	 * 2: pll2, 3: pll2p.
 	 */
-	if (val == 1 && cpu->apbs &&
-	    (readl_relaxed(cpu->apbs + 0x108) & BIT(18)))
+	if (val == 1 && cpu->mpmu &&
+	    (readl_relaxed(cpu->mpmu + MPMU_PLL3CR) & MPMU_PLL3CR_1248_SEL))
 		return 4;
 
 	return val;
@@ -167,22 +283,255 @@ static u8 pxa988_cpu_get_parent(struct clk_hw *hw)
 static unsigned long pxa988_cpu_recalc_rate(struct clk_hw *hw,
 					    unsigned long parent_rate)
 {
-	struct pxa988_cpu_ro *cpu = to_pxa988_cpu_ro(hw);
+	struct pxa988_cpu_clk *cpu = to_pxa988_cpu_clk(hw);
 	u32 ccsr = readl_relaxed(cpu->base + APMU_CCSR);
-	u32 div = (ccsr & 0x7) + 1;
+	u32 div = (ccsr & APMU_CCR_CORE_DIV_MASK) + 1;
 
 	return parent_rate / div;
 }
 
-static const struct clk_ops pxa988_cpu_ro_ops = {
+static void pxa988_cpu_clr_aprd_status(void __iomem *base)
+{
+	u32 val = readl_relaxed(base + APMU_CCR);
+
+	writel_relaxed(val | APMU_CCR_RD_ST_CLEAR, base + APMU_CCR);
+	writel_relaxed(val & ~APMU_CCR_RD_ST_CLEAR, base + APMU_CCR);
+}
+
+static int pxa988_cpu_determine_rate(struct clk_hw *hw,
+				     struct clk_rate_request *req)
+{
+	struct clk_hw *best_parent = NULL;
+	unsigned long best_parent_rate = 0;
+	unsigned long best_rate = 0;
+	unsigned long best_diff = ULONG_MAX;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pxa988_cpu_opps); i++) {
+		const struct pxa988_cpu_opp *opp = &pxa988_cpu_opps[i];
+		struct clk_hw *parent;
+		unsigned long p_rate, rate, diff;
+
+		parent = clk_hw_get_parent_by_index(hw, opp->parent_idx);
+		if (!parent)
+			continue;
+
+		p_rate = clk_hw_get_rate(parent);
+		if (!p_rate)
+			continue;
+
+		rate = p_rate / (opp->pclk_div + 1);
+		diff = abs_diff(rate, req->rate);
+		if (diff < best_diff) {
+			best_diff = diff;
+			best_rate = rate;
+			best_parent = parent;
+			best_parent_rate = p_rate;
+		}
+	}
+
+	if (!best_parent)
+		return -EINVAL;
+
+	req->best_parent_hw = best_parent;
+	req->best_parent_rate = best_parent_rate;
+	req->rate = best_rate;
+
+	return 0;
+}
+
+static const struct pxa988_cpu_opp *
+pxa988_cpu_find_opp(struct clk_hw *hw, u8 parent_idx, unsigned long rate,
+		    unsigned long parent_rate)
+{
+	const struct pxa988_cpu_opp *best = NULL;
+	unsigned long best_diff = ULONG_MAX;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pxa988_cpu_opps); i++) {
+		const struct pxa988_cpu_opp *opp = &pxa988_cpu_opps[i];
+		unsigned long opp_rate, diff;
+
+		if (opp->parent_idx != parent_idx)
+			continue;
+
+		opp_rate = parent_rate / (opp->pclk_div + 1);
+		diff = abs_diff(opp_rate, rate);
+		if (diff < best_diff) {
+			best_diff = diff;
+			best = opp;
+		}
+	}
+
+	return best;
+}
+
+static void pxa988_cpu_set_sram_rtc(struct pxa988_cpu_clk *cpu,
+				    const struct pxa988_cpu_opp *opp,
+				    unsigned long parent_rate)
+{
+	u32 l1_rtc = opp->l1_rtc;
+	u32 l2_rtc = opp->l2_rtc;
+
+	if (!cpu->ciu)
+		return;
+
+	/* LPDDR400 (800 MHz) uses lower SRAM timing than LPDDR533 (1066 MHz). */
+	if (opp->parent_idx == 2 && parent_rate <= 900 * HZ_PER_MHZ) {
+		l1_rtc = 0x88888888;
+		l2_rtc = 0x00008444;
+	}
+
+	writel_relaxed(l1_rtc, cpu->ciu + CIU_CPU_CONF_SRAM_0);
+	writel_relaxed(l2_rtc, cpu->ciu + CIU_CPU_CONF_SRAM_1);
+}
+
+static int pxa988_cpu_apply_opp(struct pxa988_cpu_clk *cpu,
+				const struct pxa988_cpu_opp *opp,
+				unsigned long old_rate,
+				unsigned long new_rate,
+				unsigned long parent_rate)
+{
+	unsigned long flags, fccr_flags;
+	u32 val, ccsr, cc2r;
+	int ret;
+
+	if (!cpu->mpmu)
+		return -ENODEV;
+
+	spin_lock_irqsave(&pxa988_fc_lock, flags);
+
+	/* Raise SRAM RTC/WTC before increasing frequency. */
+	if (new_rate > old_rate)
+		pxa988_cpu_set_sram_rtc(cpu, opp, parent_rate);
+
+	/* Ensure CP allows AP frequency change. */
+	val = readl_relaxed(cpu->base + APMU_CP_CCR);
+	if (!(val & APMU_CCR_ALLOW_SPD_CHG))
+		writel_relaxed(val | APMU_CCR_ALLOW_SPD_CHG,
+			       cpu->base + APMU_CP_CCR);
+
+	/* Clear any stale AP FC done status before triggering. */
+	val = readl_relaxed(cpu->base + APMU_ISR);
+	if (val & APMU_ISR_AP_FC_DONE)
+		writel_relaxed(val & ~APMU_ISR_AP_FC_DONE,
+			       cpu->base + APMU_ISR);
+
+	/* Acquire AP-CP mutual exclusion lock on APMU_CCSR. */
+	ret = readl_relaxed_poll_timeout_atomic(cpu->base + APMU_CCSR, ccsr,
+						!(ccsr & APMU_CCSR_CP_RD_STATUS) &&
+						(ccsr & APMU_CCSR_AP_RD_STATUS),
+						1, 100000);
+	if (ret) {
+		pr_err("%s: failed to acquire AP FC lock (CCSR=0x%x)\n",
+		       __func__, ccsr);
+		pxa988_cpu_clr_aprd_status(cpu->base);
+		spin_unlock_irqrestore(&pxa988_fc_lock, flags);
+		return ret;
+	}
+
+	/* Select PLL3P vs PLL1_1248 when using sel=1, and update MPMU_FCCR. */
+	spin_lock_irqsave(&pxa988_fccr_lock, fccr_flags);
+	if (opp->parent_idx == 4) {
+		val = readl_relaxed(cpu->mpmu + MPMU_PLL3CR);
+		val |= MPMU_PLL3CR_1248_SEL;
+		writel_relaxed(val, cpu->mpmu + MPMU_PLL3CR);
+	}
+	val = readl_relaxed(cpu->mpmu + MPMU_FCCR);
+	val &= ~MPMU_FCCR_MOH_MASK;
+	val |= (opp->ap_clk_sel << MPMU_FCCR_MOH_SHIFT) & MPMU_FCCR_MOH_MASK;
+	writel_relaxed(val, cpu->mpmu + MPMU_FCCR);
+	spin_unlock_irqrestore(&pxa988_fccr_lock, fccr_flags);
+
+	/* Keep TWD divider (/8 of cpu_clk) synchronized. */
+	cc2r = readl_relaxed(cpu->base + APMU_CC2R);
+	cc2r &= ~APMU_CC2R_PERI_DIV_MASK;
+	cc2r |= opp->peri_div & APMU_CC2R_PERI_DIV_MASK;
+	writel_relaxed(cc2r, cpu->base + APMU_CC2R);
+
+	/* Program core/L2/PD/BA dividers and trigger core frequency change. */
+	val = readl_relaxed(cpu->base + APMU_CCR);
+	val &= ~(APMU_CCR_CORE_DIV_MASK | APMU_CCR_PD_DIV_MASK |
+		 APMU_CCR_BA_DIV_MASK | APMU_CCR_L2_DIV_MASK);
+	val |= (opp->pclk_div & 0x7) |
+	       ((opp->pdclk_div & 0x7) << 3) |
+	       ((opp->baclk_div & 0x7) << 6) |
+	       ((opp->l2clk_div & 0x7) << 9) |
+	       APMU_CCR_ALLOW_SPD_CHG |
+	       APMU_CCR_CORE_FC_REQ;
+	writel_relaxed(val, cpu->base + APMU_CCR);
+
+	ret = readl_relaxed_poll_timeout_atomic(cpu->base + APMU_ISR, val,
+						val & APMU_ISR_AP_FC_DONE,
+						1, 1000);
+	if (ret)
+		pr_err("%s: AP frequency change timeout (ISR=0x%x)\n",
+		       __func__, val);
+
+	/* Clear AP FC done signal and FC request bit. */
+	writel_relaxed(val & ~APMU_ISR_AP_FC_DONE, cpu->base + APMU_ISR);
+	val = readl_relaxed(cpu->base + APMU_CCR);
+	writel_relaxed(val & ~APMU_CCR_CORE_FC_REQ, cpu->base + APMU_CCR);
+
+	pxa988_cpu_clr_aprd_status(cpu->base);
+
+	/* Lower SRAM RTC/WTC after decreasing frequency. */
+	if (new_rate < old_rate)
+		pxa988_cpu_set_sram_rtc(cpu, opp, parent_rate);
+
+	spin_unlock_irqrestore(&pxa988_fc_lock, flags);
+
+	return ret;
+}
+
+static int pxa988_cpu_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
+					  unsigned long parent_rate, u8 index)
+{
+	struct pxa988_cpu_clk *cpu = to_pxa988_cpu_clk(hw);
+	const struct pxa988_cpu_opp *opp;
+	unsigned long old_rate = clk_hw_get_rate(hw);
+
+	opp = pxa988_cpu_find_opp(hw, index, rate, parent_rate);
+	if (!opp)
+		return -EINVAL;
+
+	return pxa988_cpu_apply_opp(cpu, opp, old_rate, rate, parent_rate);
+}
+
+static int pxa988_cpu_set_rate(struct clk_hw *hw, unsigned long rate,
+			       unsigned long parent_rate)
+{
+	u8 index = pxa988_cpu_get_parent(hw);
+
+	return pxa988_cpu_set_rate_and_parent(hw, rate, parent_rate, index);
+}
+
+static int pxa988_cpu_set_parent(struct clk_hw *hw, u8 index)
+{
+	struct clk_hw *parent = clk_hw_get_parent_by_index(hw, index);
+	unsigned long parent_rate;
+
+	if (!parent)
+		return -EINVAL;
+
+	parent_rate = clk_hw_get_rate(parent);
+	return pxa988_cpu_set_rate_and_parent(hw, parent_rate, parent_rate,
+					      index);
+}
+
+static const struct clk_ops pxa988_cpu_ops = {
 	.get_parent = pxa988_cpu_get_parent,
+	.set_parent = pxa988_cpu_set_parent,
 	.recalc_rate = pxa988_cpu_recalc_rate,
+	.determine_rate = pxa988_cpu_determine_rate,
+	.set_rate = pxa988_cpu_set_rate,
+	.set_rate_and_parent = pxa988_cpu_set_rate_and_parent,
 };
 
 static unsigned long pxa988_twd_recalc_rate(struct clk_hw *hw,
 					    unsigned long parent_rate)
 {
-	struct pxa988_cpu_ro *twd = to_pxa988_cpu_ro(hw);
+	struct pxa988_cpu_clk *twd = to_pxa988_cpu_clk(hw);
 	u32 cc2sr = readl_relaxed(twd->base + APMU_CC2SR);
 	u32 div = ((cc2sr & 0x7) + 1) * 4;
 
@@ -193,31 +542,301 @@ static const struct clk_ops pxa988_twd_ro_ops = {
 	.recalc_rate = pxa988_twd_recalc_rate,
 };
 
+struct pxa988_ddr_opp {
+	u8 ddr_sel;	/* parent index in periph_parent_names & FCCR[24:23] */
+	u8 dclk_div;	/* CCR[14:12]: dclk = parent / (2 * (div + 1)) */
+	u8 tbl_idx;	/* DMCU timing table index (1, 3, or 5) */
+	u8 axi_sel;	/* FCCR[25],[19] */
+	u8 aclk_div;	/* CCR[17:15]: aclk = axi_src / (div + 1) */
+};
+
+static const struct pxa988_ddr_opp pxa988_ddr_opps[] = {
+	{	/* 156 MHz DDR (pll1_624 / 4), 78 MHz AXI (pll1_624 / 8) */
+		.ddr_sel = 1,
+		.dclk_div = 1,
+		.tbl_idx = 1,
+		.axi_sel = 1,
+		.aclk_div = 7,
+	},
+	{	/* 312 MHz DDR (pll1_624 / 2), 156 MHz AXI (pll1_624 / 4) */
+		.ddr_sel = 1,
+		.dclk_div = 0,
+		.tbl_idx = 3,
+		.axi_sel = 1,
+		.aclk_div = 3,
+	},
+	{	/* 533 MHz (LPDDR533) or 400 MHz (LPDDR400) from pll2p / 2 */
+		.ddr_sel = 3,
+		.dclk_div = 0,
+		.tbl_idx = 5,
+		.axi_sel = 0,	/* pll1_416 / 2 = 208 MHz (adjusted for 400M) */
+		.aclk_div = 1,
+	},
+};
+
+static u8 pxa988_ddr_get_parent(struct clk_hw *hw)
+{
+	struct pxa988_cpu_clk *ddr = to_pxa988_cpu_clk(hw);
+
+	return (readl_relaxed(ddr->base + APMU_PLL_SEL_STATUS) >> 4) & 0x3;
+}
+
+static unsigned long pxa988_ddr_recalc_rate(struct clk_hw *hw,
+					    unsigned long parent_rate)
+{
+	struct pxa988_cpu_clk *ddr = to_pxa988_cpu_clk(hw);
+	u32 ccsr = readl_relaxed(ddr->base + APMU_CCSR);
+	u32 div = ((ccsr & APMU_CCR_DDR_DIV_MASK) >> APMU_CCR_DDR_DIV_SHIFT) + 1;
+
+	return parent_rate / (2 * div);
+}
+
+static int pxa988_ddr_determine_rate(struct clk_hw *hw,
+				     struct clk_rate_request *req)
+{
+	struct clk_hw *best_parent = NULL;
+	unsigned long best_parent_rate = 0;
+	unsigned long best_rate = 0;
+	unsigned long best_diff = ULONG_MAX;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pxa988_ddr_opps); i++) {
+		const struct pxa988_ddr_opp *opp = &pxa988_ddr_opps[i];
+		struct clk_hw *parent;
+		unsigned long p_rate, rate, diff;
+
+		parent = clk_hw_get_parent_by_index(hw, opp->ddr_sel);
+		if (!parent)
+			continue;
+
+		p_rate = clk_hw_get_rate(parent);
+		if (!p_rate)
+			continue;
+
+		rate = p_rate / (2 * (opp->dclk_div + 1));
+		diff = abs_diff(rate, req->rate);
+		if (diff < best_diff) {
+			best_diff = diff;
+			best_rate = rate;
+			best_parent = parent;
+			best_parent_rate = p_rate;
+		}
+	}
+
+	if (!best_parent)
+		return -EINVAL;
+
+	req->best_parent_hw = best_parent;
+	req->best_parent_rate = best_parent_rate;
+	req->rate = best_rate;
+
+	return 0;
+}
+
+static const struct pxa988_ddr_opp *
+pxa988_ddr_find_opp(u8 parent_idx, unsigned long rate, unsigned long parent_rate)
+{
+	const struct pxa988_ddr_opp *best = NULL;
+	unsigned long best_diff = ULONG_MAX;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pxa988_ddr_opps); i++) {
+		const struct pxa988_ddr_opp *opp = &pxa988_ddr_opps[i];
+		unsigned long opp_rate, diff;
+
+		if (opp->ddr_sel != parent_idx)
+			continue;
+
+		opp_rate = parent_rate / (2 * (opp->dclk_div + 1));
+		diff = abs_diff(opp_rate, rate);
+		if (diff < best_diff) {
+			best_diff = diff;
+			best = opp;
+		}
+	}
+
+	return best;
+}
+
+static int pxa988_ddr_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
+					  unsigned long parent_rate, u8 index)
+{
+	struct pxa988_cpu_clk *ddr = to_pxa988_cpu_clk(hw);
+	const struct pxa988_ddr_opp *opp;
+	unsigned long flags, fccr_flags;
+	u8 axi_sel, aclk_div;
+	u32 val, ccsr;
+	int ret;
+
+	if (!ddr->mpmu)
+		return -ENODEV;
+
+	opp = pxa988_ddr_find_opp(index, rate, parent_rate);
+	if (!opp)
+		return -EINVAL;
+
+	axi_sel = opp->axi_sel;
+	aclk_div = opp->aclk_div;
+	/* LPDDR400 (pll2p = 800 MHz) uses pll2p / 4 = 200 MHz for AXI. */
+	if (opp->ddr_sel == 3 && parent_rate <= 900 * HZ_PER_MHZ) {
+		axi_sel = 3;
+		aclk_div = 3;
+	}
+
+	spin_lock_irqsave(&pxa988_fc_lock, flags);
+
+	val = readl_relaxed(ddr->base + APMU_CP_CCR);
+	if (!(val & APMU_CCR_ALLOW_SPD_CHG))
+		writel_relaxed(val | APMU_CCR_ALLOW_SPD_CHG,
+			       ddr->base + APMU_CP_CCR);
+
+	val = readl_relaxed(ddr->base + APMU_ISR);
+	if (val & APMU_ISR_AP_FC_DONE)
+		writel_relaxed(val & ~APMU_ISR_AP_FC_DONE,
+			       ddr->base + APMU_ISR);
+
+	ret = readl_relaxed_poll_timeout_atomic(ddr->base + APMU_CCSR, ccsr,
+						!(ccsr & APMU_CCSR_CP_RD_STATUS) &&
+						(ccsr & APMU_CCSR_AP_RD_STATUS),
+						1, 100000);
+	if (ret) {
+		pr_err("%s: failed to acquire AP FC lock (CCSR=0x%x)\n",
+		       __func__, ccsr);
+		pxa988_cpu_clr_aprd_status(ddr->base);
+		spin_unlock_irqrestore(&pxa988_fc_lock, flags);
+		return ret;
+	}
+
+	spin_lock_irqsave(&pxa988_fccr_lock, fccr_flags);
+	val = readl_relaxed(ddr->mpmu + MPMU_FCCR);
+	val &= ~(MPMU_FCCR_DDR_MASK | MPMU_FCCR_AXI0_BIT | MPMU_FCCR_AXI1_BIT);
+	val |= (opp->ddr_sel << MPMU_FCCR_DDR_SHIFT) & MPMU_FCCR_DDR_MASK;
+	if (axi_sel & BIT(0))
+		val |= MPMU_FCCR_AXI0_BIT;
+	if (axi_sel & BIT(1))
+		val |= MPMU_FCCR_AXI1_BIT;
+	writel_relaxed(val, ddr->mpmu + MPMU_FCCR);
+	spin_unlock_irqrestore(&pxa988_fccr_lock, fccr_flags);
+
+	/* Enable table-based DDR FC and select DMCU timing table index. */
+	val = readl_relaxed(ddr->base + APMU_MC_HW_SLP_TYPE);
+	val &= ~(APMU_MC_TBL_FC_DIS | APMU_MC_TBL_IDX_MASK);
+	val |= (opp->tbl_idx << APMU_MC_TBL_IDX_SHIFT) & APMU_MC_TBL_IDX_MASK;
+	writel_relaxed(val, ddr->base + APMU_MC_HW_SLP_TYPE);
+
+	/* Program DDR/AXI dividers and trigger combined DDR+AXI FC. */
+	val = readl_relaxed(ddr->base + APMU_CCR);
+	val &= ~(APMU_CCR_DDR_DIV_MASK | APMU_CCR_BUS_DIV_MASK);
+	val |= ((opp->dclk_div << APMU_CCR_DDR_DIV_SHIFT) & APMU_CCR_DDR_DIV_MASK) |
+	       ((aclk_div << APMU_CCR_BUS_DIV_SHIFT) & APMU_CCR_BUS_DIV_MASK) |
+	       APMU_CCR_ALLOW_SPD_CHG |
+	       APMU_CCR_DDR_FC_REQ |
+	       APMU_CCR_BUS_FC_REQ;
+	writel_relaxed(val, ddr->base + APMU_CCR);
+
+	ret = readl_relaxed_poll_timeout_atomic(ddr->base + APMU_ISR, val,
+						val & APMU_ISR_AP_FC_DONE,
+						1, 1000);
+	if (ret)
+		pr_err("%s: DDR/AXI FC timeout (ISR=0x%x)\n", __func__, val);
+
+	writel_relaxed(val & ~APMU_ISR_AP_FC_DONE, ddr->base + APMU_ISR);
+	val = readl_relaxed(ddr->base + APMU_CCR);
+	val &= ~(APMU_CCR_DDR_FC_REQ | APMU_CCR_BUS_FC_REQ);
+	writel_relaxed(val, ddr->base + APMU_CCR);
+
+	pxa988_cpu_clr_aprd_status(ddr->base);
+	spin_unlock_irqrestore(&pxa988_fc_lock, flags);
+
+	return ret;
+}
+
+static int pxa988_ddr_set_rate(struct clk_hw *hw, unsigned long rate,
+			       unsigned long parent_rate)
+{
+	return pxa988_ddr_set_rate_and_parent(hw, rate, parent_rate,
+					      pxa988_ddr_get_parent(hw));
+}
+
+static int pxa988_ddr_set_parent(struct clk_hw *hw, u8 index)
+{
+	struct clk_hw *parent = clk_hw_get_parent_by_index(hw, index);
+	unsigned long parent_rate;
+
+	if (!parent)
+		return -EINVAL;
+
+	parent_rate = clk_hw_get_rate(parent);
+	return pxa988_ddr_set_rate_and_parent(hw, parent_rate / 2, parent_rate,
+					      index);
+}
+
+static const struct clk_ops pxa988_ddr_ops = {
+	.get_parent = pxa988_ddr_get_parent,
+	.set_parent = pxa988_ddr_set_parent,
+	.recalc_rate = pxa988_ddr_recalc_rate,
+	.determine_rate = pxa988_ddr_determine_rate,
+	.set_rate = pxa988_ddr_set_rate,
+	.set_rate_and_parent = pxa988_ddr_set_rate_and_parent,
+};
+
+static void __init pxa988_init_fc_setting(void __iomem *base)
+{
+	u32 val;
+
+	writel_relaxed(APMU_ISR_AP_FC_DONE, base + APMU_IMR);
+
+	val = readl_relaxed(base + APMU_CP_CCR);
+	val |= APMU_CCR_ALLOW_SPD_CHG;
+	writel_relaxed(val, base + APMU_CP_CCR);
+
+	val = readl_relaxed(base + APMU_DEBUG);
+	val |= APMU_DEBUG_CA9_HALT_ACK | APMU_DEBUG_AP_WFI_FC |
+	       APMU_DEBUG_CP_WFI_FC | APMU_DEBUG_CP_CLK_MASK |
+	       APMU_DEBUG_CP_HALT_MASK | APMU_DEBUG_LCD_BLANK;
+	writel_relaxed(val, base + APMU_DEBUG);
+
+	val = readl_relaxed(base + APMU_CCR);
+	val |= APMU_CCR_ASYNC_ALL | APMU_CCR_ALLOW_SPD_CHG;
+	writel_relaxed(val, base + APMU_CCR);
+}
+
 static void __init pxa988_register_cpu_twd(struct mmp_clk_unit *unit,
 					   void __iomem *base)
 {
-	struct pxa988_cpu_ro *cpu, *twd;
+	struct pxa988_cpu_clk *cpu, *twd, *ddr;
 	struct clk_init_data cpu_init = {};
 	struct clk_init_data twd_init = {};
-	struct device_node *mpmu_np;
-	void __iomem *apbs = NULL;
+	struct clk_init_data ddr_init = {};
+	struct device_node *np;
+	void __iomem *mpmu = NULL;
+	void __iomem *ciu = NULL;
 	const char *twd_parent = "cpu_clk";
 
-	mpmu_np = of_find_compatible_node(NULL, NULL, "marvell,pxa988-mpmu");
-	if (mpmu_np) {
-		apbs = of_iomap(mpmu_np, 1);
-		of_node_put(mpmu_np);
+	np = of_find_compatible_node(NULL, NULL, "marvell,pxa988-mpmu");
+	if (np) {
+		mpmu = of_iomap(np, 0);
+		of_node_put(np);
 	}
+
+	np = of_find_compatible_node(NULL, NULL, "marvell,pxa988-ciu");
+	if (np) {
+		ciu = of_iomap(np, 0);
+		of_node_put(np);
+	}
+
+	pxa988_init_fc_setting(base);
 
 	cpu = kzalloc_obj(*cpu);
 	if (cpu) {
 		cpu_init.name = "cpu_clk";
-		cpu_init.ops = &pxa988_cpu_ro_ops;
+		cpu_init.ops = &pxa988_cpu_ops;
 		cpu_init.parent_names = cpu_parent_names;
 		cpu_init.num_parents = ARRAY_SIZE(cpu_parent_names);
 		cpu_init.flags = CLK_GET_RATE_NOCACHE;
 		cpu->base = base;
-		cpu->apbs = apbs;
+		cpu->mpmu = mpmu;
+		cpu->ciu = ciu;
 		cpu->hw.init = &cpu_init;
 		if (!clk_hw_register(NULL, &cpu->hw))
 			mmp_clk_add(unit, PXA988_CLK_CPU, cpu->hw.clk);
@@ -233,12 +852,27 @@ static void __init pxa988_register_cpu_twd(struct mmp_clk_unit *unit,
 		twd_init.num_parents = 1;
 		twd_init.flags = CLK_GET_RATE_NOCACHE;
 		twd->base = base;
-		twd->is_twd = true;
 		twd->hw.init = &twd_init;
 		if (!clk_hw_register(NULL, &twd->hw))
 			mmp_clk_add(unit, PXA988_CLK_TWD, twd->hw.clk);
 		else
 			kfree(twd);
+	}
+
+	ddr = kzalloc_obj(*ddr);
+	if (ddr) {
+		ddr_init.name = "ddr_clk";
+		ddr_init.ops = &pxa988_ddr_ops;
+		ddr_init.parent_names = periph_parent_names;
+		ddr_init.num_parents = ARRAY_SIZE(periph_parent_names);
+		ddr_init.flags = CLK_GET_RATE_NOCACHE;
+		ddr->base = base;
+		ddr->mpmu = mpmu;
+		ddr->hw.init = &ddr_init;
+		if (!clk_hw_register(NULL, &ddr->hw))
+			mmp_clk_add(unit, PXA988_CLK_DDR, ddr->hw.clk);
+		else
+			kfree(ddr);
 	}
 }
 

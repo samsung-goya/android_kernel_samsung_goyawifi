@@ -250,6 +250,8 @@ void mmp_clk_init(struct device_node *np, struct mmp_clk_unit *unit,
 void mmp_clk_add(struct mmp_clk_unit *unit, unsigned int id,
 		struct clk *clk);
 
+extern spinlock_t pxa988_fccr_lock;
+
 /* Power islands */
 #define MMP_PM_DOMAIN_NO_DISABLE		BIT(0)
 
