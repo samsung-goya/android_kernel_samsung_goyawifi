@@ -132,8 +132,8 @@
 			interrupts = <GIC_SPI 14 IRQ_TYPE_LEVEL_HIGH>;
 			cache-unified;
 			cache-level = <2>;
-			arm,tag-latency = <1 2 1>;
-			arm,data-latency = <1 2 1>;
+			arm,tag-latency = <2 1 1>;
+			arm,data-latency = <2 1 1>;
 			arm,shared-override;
 			prefetch-data = <1>;
 			prefetch-instr = <1>;
