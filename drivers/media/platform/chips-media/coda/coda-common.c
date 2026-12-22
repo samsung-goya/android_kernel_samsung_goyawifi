@@ -43,6 +43,7 @@
 #define CODA_NAME		"coda"
 
 #define CODADX6_MAX_INSTANCES	4
+#define CODA7542_MAX_INSTANCES	10
 #define CODA_MAX_FORMATS	5
 
 #define CODA_ISRAM_SIZE	(2048 * 2)
@@ -2809,6 +2810,8 @@ static int coda_open(struct file *file)
 
 	if (dev->devtype->product == CODA_DX6)
 		max = CODADX6_MAX_INSTANCES - 1;
+	else if (dev->devtype->product == CODA_7542)
+		max = CODA7542_MAX_INSTANCES - 1;
 	idx = ida_alloc_max(&dev->ida, max, GFP_KERNEL);
 	if (idx < 0) {
 		ret = idx;
@@ -3343,7 +3346,8 @@ static const struct coda_devtype coda_devdata[] = {
 		.num_codecs   = ARRAY_SIZE(coda7542_codecs),
 		.vdevs        = coda7_video_devices,
 		.num_vdevs    = ARRAY_SIZE(coda7_video_devices),
-		.workbuf_size = 128 * 1024,
+		/* the firmware keeps its per-instance state past the first 160 KiB */
+		.workbuf_size = 740 * 1024,
 		.tempbuf_size = 304 * 1024,
 		.iram_size    = 0x11600,
 	},
