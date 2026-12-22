@@ -415,10 +415,9 @@ static int pxa988_dvc_hw_init(struct pxa988_dvc *dvc)
 		}
 	}
 
-	/* Enable global active HW DVC and unmask AP VC done status. */
+	/* Enable global active & LPM HW DVC and unmask AP VC done status. */
 	val = readl_relaxed(dvc->base + DVC_DVCR);
-	val &= ~DVC_DVCR_LPM_AVC_EN;
-	val |= DVC_DVCR_ACT_AVC_EN;
+	val |= DVC_DVCR_ACT_AVC_EN | DVC_DVCR_LPM_AVC_EN;
 	writel_relaxed(val, dvc->base + DVC_DVCR);
 
 	val = readl_relaxed(dvc->base + DVC_IMR);
@@ -435,23 +434,26 @@ static int pxa988_dvc_hw_init(struct pxa988_dvc *dvc)
 	if (ret)
 		return ret;
 
-	/* Configure CP/DP active votes (VL0 on Wi-Fi-only, VL2 on 3G). */
+	/* Configure CP/DP active votes (VL0 on Wi-Fi-only, VL2 on 3G) and LPM VL0. */
 	val = ((dvc->cp_min_vl << DVC_XP_ACT_VL_SHIFT) & DVC_XP_ACT_VL_MASK) |
-	      DVC_XP_ACT_VCREQ;
+	      DVC_XP_LPM_AVC_EN | DVC_XP_ACT_VCREQ;
 	writel_relaxed(val, dvc->base + DVC_CP);
 	writel_relaxed(val, dvc->base + DVC_DP);
 
-	/* Keep LPM auto-drop disabled until cpuidle/suspend are enabled. */
+	/* Enable LPM auto-drop to VL0 for C2/D1p/D1/D2 idle and sleep states. */
 	val = readl_relaxed(dvc->base + DVC_AP);
-	val &= ~(DVC_XP_LPM_VL_MASK | DVC_XP_LPM_AVC_EN);
+	val &= ~DVC_XP_LPM_VL_MASK;
+	val |= DVC_XP_LPM_AVC_EN;
 	writel_relaxed(val, dvc->base + DVC_AP);
 
 	val = readl_relaxed(dvc->base + DVC_APSUB);
-	val &= ~(DVC_APSUB_IDLE_EN | DVC_APSUB_NUDR_SLP_EN);
+	val &= ~(GENMASK(2, 0) | GENMASK(10, 8));
+	val |= DVC_APSUB_IDLE_EN | DVC_APSUB_NUDR_SLP_EN;
 	writel_relaxed(val, dvc->base + DVC_APSUB);
 
 	val = readl_relaxed(dvc->base + DVC_CHIP);
-	val &= ~(DVC_CHIP_NUDR_SLP_EN | DVC_CHIP_UDR_SLP_EN);
+	val &= ~(GENMASK(2, 0) | GENMASK(6, 4));
+	val |= DVC_CHIP_NUDR_SLP_EN | DVC_CHIP_UDR_SLP_EN;
 	writel_relaxed(val, dvc->base + DVC_CHIP);
 
 	return 0;
@@ -472,6 +474,8 @@ static int pxa988_dvc_status_show(struct seq_file *s, void *data)
 	seq_printf(s, "DVC_AP:    0x%08x\n", readl_relaxed(dvc->base + DVC_AP));
 	seq_printf(s, "DVC_CP:    0x%08x\n", readl_relaxed(dvc->base + DVC_CP));
 	seq_printf(s, "DVC_DP:    0x%08x\n", readl_relaxed(dvc->base + DVC_DP));
+	seq_printf(s, "DVC_APSUB: 0x%08x\n", readl_relaxed(dvc->base + DVC_APSUB));
+	seq_printf(s, "DVC_CHIP:  0x%08x\n", readl_relaxed(dvc->base + DVC_CHIP));
 	seq_printf(s, "DVC_STAT:  0x%08x (active VL%u = %u uV)\n",
 		   status, cur_vl,
 		   cur_vl < PXA988_DVC_NUM_VL ? dvc->vl_uv[cur_vl] : 0);
