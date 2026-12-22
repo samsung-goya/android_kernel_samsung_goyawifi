@@ -131,6 +131,7 @@
 			cache-level = <2>;
 			arm,tag-latency = <1 2 1>;
 			arm,data-latency = <1 2 1>;
+			arm,shared-override;
 			prefetch-data = <1>;
 			prefetch-instr = <1>;
 		};
