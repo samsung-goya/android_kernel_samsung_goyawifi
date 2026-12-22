@@ -13,6 +13,8 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
+#include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
@@ -780,6 +782,30 @@ static void smb328_shutdown(struct i2c_client *client)
 	mutex_unlock(&chg->lock);
 }
 
+static int smb328_suspend(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+
+	if (client->irq > 0)
+		enable_irq_wake(client->irq);
+
+	return pinctrl_pm_select_sleep_state(dev);
+}
+
+static int smb328_resume(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	int ret;
+
+	ret = pinctrl_pm_select_default_state(dev);
+	if (client->irq > 0)
+		disable_irq_wake(client->irq);
+
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(smb328_pm_ops, smb328_suspend, smb328_resume);
+
 static const struct i2c_device_id smb328_id[] = {
 	{ "smb328" },
 	{ }
@@ -796,6 +822,7 @@ static struct i2c_driver smb328_driver = {
 	.driver = {
 		.name = "smb328-charger",
 		.of_match_table = smb328_of_match,
+		.pm = pm_sleep_ptr(&smb328_pm_ops),
 	},
 	.probe = smb328_probe,
 	.shutdown = smb328_shutdown,

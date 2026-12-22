@@ -12,6 +12,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/spinlock.h>
@@ -269,6 +270,7 @@ static int pxa988_wdt_probe(struct platform_device *pdev)
 	wdt->wdd.timeout = WDT_DEFAULT_TIMEOUT;
 	wdt->wdd.parent = dev;
 
+	platform_set_drvdata(pdev, wdt);
 	watchdog_set_drvdata(&wdt->wdd, wdt);
 	watchdog_set_restart_priority(&wdt->wdd, 128);
 	watchdog_init_timeout(&wdt->wdd, 0, dev);
@@ -294,6 +296,29 @@ static int pxa988_wdt_probe(struct platform_device *pdev)
 	return devm_watchdog_register_device(dev, &wdt->wdd);
 }
 
+static int pxa988_wdt_suspend(struct device *dev)
+{
+	struct pxa988_wdt *wdt = dev_get_drvdata(dev);
+
+	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
+		pxa988_wdt_stop(&wdt->wdd);
+
+	return 0;
+}
+
+static int pxa988_wdt_resume(struct device *dev)
+{
+	struct pxa988_wdt *wdt = dev_get_drvdata(dev);
+
+	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
+		pxa988_wdt_start(&wdt->wdd);
+
+	return 0;
+}
+
+static DEFINE_NOIRQ_DEV_PM_OPS(pxa988_wdt_pm_ops,
+			       pxa988_wdt_suspend, pxa988_wdt_resume);
+
 static const struct of_device_id pxa988_wdt_of_match[] = {
 	{ .compatible = "marvell,pxa988-wdt" },
 	{ }
@@ -305,6 +330,7 @@ static struct platform_driver pxa988_wdt_driver = {
 	.driver = {
 		.name = "pxa988-wdt",
 		.of_match_table = pxa988_wdt_of_match,
+		.pm = pm_sleep_ptr(&pxa988_wdt_pm_ops),
 	},
 };
 module_platform_driver(pxa988_wdt_driver);

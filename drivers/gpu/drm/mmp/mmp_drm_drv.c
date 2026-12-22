@@ -23,6 +23,7 @@
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_managed.h>
+#include <drm/drm_modeset_helper.h>
 #include <drm/drm_of.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
@@ -230,6 +231,29 @@ static void mmp_drm_shutdown(struct platform_device *pdev)
 		drm_atomic_helper_shutdown(&mmp->drm);
 }
 
+static int mmp_drm_suspend(struct device *dev)
+{
+	struct mmp_drm *mmp = dev_get_drvdata(dev);
+
+	if (!mmp)
+		return 0;
+
+	return drm_mode_config_helper_suspend(&mmp->drm);
+}
+
+static int mmp_drm_resume(struct device *dev)
+{
+	struct mmp_drm *mmp = dev_get_drvdata(dev);
+
+	if (!mmp)
+		return 0;
+
+	return drm_mode_config_helper_resume(&mmp->drm);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mmp_drm_pm_ops, mmp_drm_suspend,
+				mmp_drm_resume);
+
 static const struct of_device_id mmp_drm_of_match[] = {
 	{ .compatible = "marvell,pxa988-display" },
 	{ }
@@ -243,6 +267,7 @@ static struct platform_driver mmp_drm_platform_driver = {
 	.driver = {
 		.name = "mmp-drm",
 		.of_match_table = mmp_drm_of_match,
+		.pm = pm_sleep_ptr(&mmp_drm_pm_ops),
 	},
 };
 
