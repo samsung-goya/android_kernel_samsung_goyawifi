@@ -667,6 +667,25 @@ static int coda_try_fmt(struct coda_ctx *ctx, const struct coda_codec *codec,
 	return 0;
 }
 
+static bool coda_quarter_turn(struct coda_ctx *ctx)
+{
+	/* CODA_ROT_90 and CODA_ROT_270 both have bit 0 set */
+	return ctx->inst_type == CODA_INST_DECODER &&
+	       (ctx->params.rot_mode & CODA_ROT_90);
+}
+
+/*
+ * On CODA7542, rotating or mirroring H.264 into NV12 corrupts the chroma.
+ * The three-plane formats are unaffected.
+ */
+static bool coda_no_nv12_transform(struct coda_ctx *ctx)
+{
+	return ctx->inst_type == CODA_INST_DECODER &&
+	       ctx->dev->devtype->product == CODA_7542 &&
+	       get_q_data(ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT)->fourcc ==
+	       V4L2_PIX_FMT_H264;
+}
+
 static int coda_try_fmt_vid_cap(struct file *file, void *priv,
 				struct v4l2_format *f)
 {
@@ -682,6 +701,10 @@ static int coda_try_fmt_vid_cap(struct file *file, void *priv,
 	ret = coda_try_pixelformat(ctx, f);
 	if (ret < 0)
 		return ret;
+
+	if (f->fmt.pix.pixelformat == V4L2_PIX_FMT_NV12 &&
+	    ctx->params.rot_mode && coda_no_nv12_transform(ctx))
+		f->fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
 
 	q_data_src = get_q_data(ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT);
 
@@ -971,6 +994,66 @@ static int coda_s_fmt_vid_out(struct file *file, void *priv,
 	return coda_s_fmt_vid_cap(file, priv, &f_cap);
 }
 
+/*
+ * Internally the capture queue keeps the unrotated geometry the decoder works
+ * in. Only userspace sees the picture turned.
+ */
+static void coda_turn_fmt(struct coda_ctx *ctx, struct v4l2_pix_format *pix)
+{
+	u32 stride = pix->bytesperline;
+
+	if (!coda_quarter_turn(ctx))
+		return;
+
+	/* the whole coded width becomes the height */
+	pix->bytesperline = pix->height;
+	pix->width = pix->height;
+	pix->height = stride;
+}
+
+static void coda_unturn_fmt(struct coda_ctx *ctx, struct v4l2_pix_format *pix)
+{
+	/* try_fmt recomputes the stride */
+	if (coda_quarter_turn(ctx))
+		swap(pix->width, pix->height);
+}
+
+static int coda_ioctl_g_fmt_vid_cap(struct file *file, void *priv,
+				    struct v4l2_format *f)
+{
+	int ret = coda_g_fmt(file, priv, f);
+
+	if (!ret)
+		coda_turn_fmt(file_to_ctx(file), &f->fmt.pix);
+	return ret;
+}
+
+static int coda_ioctl_try_fmt_vid_cap(struct file *file, void *priv,
+				      struct v4l2_format *f)
+{
+	struct coda_ctx *ctx = file_to_ctx(file);
+	int ret;
+
+	coda_unturn_fmt(ctx, &f->fmt.pix);
+	ret = coda_try_fmt_vid_cap(file, priv, f);
+	if (!ret)
+		coda_turn_fmt(ctx, &f->fmt.pix);
+	return ret;
+}
+
+static int coda_ioctl_s_fmt_vid_cap(struct file *file, void *priv,
+				    struct v4l2_format *f)
+{
+	struct coda_ctx *ctx = file_to_ctx(file);
+	int ret;
+
+	coda_unturn_fmt(ctx, &f->fmt.pix);
+	ret = coda_s_fmt_vid_cap(file, priv, f);
+	if (!ret)
+		coda_turn_fmt(ctx, &f->fmt.pix);
+	return ret;
+}
+
 static int coda_reqbufs(struct file *file, void *priv,
 			struct v4l2_requestbuffers *rb)
 {
@@ -1030,6 +1113,54 @@ void coda_m2m_buf_done(struct coda_ctx *ctx, struct vb2_v4l2_buffer *buf,
 	v4l2_m2m_buf_done(buf, state);
 }
 
+/*
+ * The rotator turns and then mirrors the whole coded frame, so the unused
+ * macroblock edges move along with the picture.
+ */
+static void coda_transform_rect(struct coda_ctx *ctx,
+				const struct coda_q_data *q_data,
+				struct v4l2_rect *r, bool whole_frame)
+{
+	u8 rot = ctx->params.rot_mode & CODA_ROT_270;
+	u32 width = q_data->bytesperline;
+	u32 height = q_data->height;
+	struct v4l2_rect in = *r;
+
+	if (rot & CODA_ROT_90) {
+		swap(width, height);
+		r->width = in.height;
+		r->height = in.width;
+	}
+
+	if (whole_frame) {
+		if (rot & CODA_ROT_90) {
+			r->width = width;
+			r->height = height;
+		}
+		return;
+	}
+
+	switch (rot) {
+	case CODA_ROT_90:
+		r->left = in.top;
+		r->top = height - in.left - in.width;
+		break;
+	case CODA_ROT_180:
+		r->left = width - in.left - in.width;
+		r->top = height - in.top - in.height;
+		break;
+	case CODA_ROT_270:
+		r->left = width - in.top - in.height;
+		r->top = in.left;
+		break;
+	}
+
+	if (ctx->params.rot_mode & CODA_MIR_HOR)
+		r->left = width - r->left - r->width;
+	if (ctx->params.rot_mode & CODA_MIR_VER)
+		r->top = height - r->top - r->height;
+}
+
 static int coda_g_selection(struct file *file, void *fh,
 			    struct v4l2_selection *s)
 {
@@ -1072,6 +1203,9 @@ static int coda_g_selection(struct file *file, void *fh,
 	}
 
 	s->r = *rsel;
+
+	if (s->type == V4L2_BUF_TYPE_VIDEO_CAPTURE && !ctx->use_vdoa)
+		coda_transform_rect(ctx, q_data, &s->r, rsel == &r);
 
 	return 0;
 }
@@ -1486,9 +1620,9 @@ static const struct v4l2_ioctl_ops coda_ioctl_ops = {
 	.vidioc_querycap	= coda_querycap,
 
 	.vidioc_enum_fmt_vid_cap = coda_enum_fmt,
-	.vidioc_g_fmt_vid_cap	= coda_g_fmt,
-	.vidioc_try_fmt_vid_cap	= coda_try_fmt_vid_cap,
-	.vidioc_s_fmt_vid_cap	= coda_s_fmt_vid_cap,
+	.vidioc_g_fmt_vid_cap	= coda_ioctl_g_fmt_vid_cap,
+	.vidioc_try_fmt_vid_cap	= coda_ioctl_try_fmt_vid_cap,
+	.vidioc_s_fmt_vid_cap	= coda_ioctl_s_fmt_vid_cap,
 
 	.vidioc_enum_fmt_vid_out = coda_enum_fmt,
 	.vidioc_g_fmt_vid_out	= coda_g_fmt,
@@ -2186,6 +2320,34 @@ static const struct vb2_ops coda_qops = {
 	.stop_streaming		= coda_stop_streaming,
 };
 
+static int coda_set_rot_mode(struct coda_ctx *ctx, u8 mask, u8 val)
+{
+	u8 rot_mode = (ctx->params.rot_mode & ~mask) | val;
+	struct coda_q_data *q_data_dst;
+	bool turns, nv12;
+	struct vb2_queue *vq;
+
+	if (rot_mode == ctx->params.rot_mode)
+		return 0;
+
+	q_data_dst = get_q_data(ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE);
+	turns = (rot_mode ^ ctx->params.rot_mode) & CODA_ROT_90;
+	nv12 = rot_mode && q_data_dst->fourcc == V4L2_PIX_FMT_NV12 &&
+	       coda_no_nv12_transform(ctx);
+
+	/* the capture format cannot change under allocated buffers */
+	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE);
+	if ((turns || nv12) && vb2_is_busy(vq))
+		return -EBUSY;
+
+	/* same size and stride, only the chroma layout differs */
+	if (nv12)
+		q_data_dst->fourcc = V4L2_PIX_FMT_YUV420;
+	ctx->params.rot_mode = rot_mode;
+
+	return 0;
+}
+
 static int coda_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	const char * const *val_names = v4l2_ctrl_get_menu(ctrl->id);
@@ -2200,18 +2362,16 @@ static int coda_s_ctrl(struct v4l2_ctrl *ctrl)
 			 ctrl->id, ctrl->name, ctrl->val);
 
 	switch (ctrl->id) {
+	case V4L2_CID_ROTATE:
+		/* V4L2 turns clockwise, CODA counterclockwise */
+		return coda_set_rot_mode(ctx, CODA_ROT_270,
+					 (360 - ctrl->val) / 90 % 4);
 	case V4L2_CID_HFLIP:
-		if (ctrl->val)
-			ctx->params.rot_mode |= CODA_MIR_HOR;
-		else
-			ctx->params.rot_mode &= ~CODA_MIR_HOR;
-		break;
+		return coda_set_rot_mode(ctx, CODA_MIR_HOR,
+					 ctrl->val ? CODA_MIR_HOR : 0);
 	case V4L2_CID_VFLIP:
-		if (ctrl->val)
-			ctx->params.rot_mode |= CODA_MIR_VER;
-		else
-			ctx->params.rot_mode &= ~CODA_MIR_VER;
-		break;
+		return coda_set_rot_mode(ctx, CODA_MIR_VER,
+					 ctrl->val ? CODA_MIR_VER : 0);
 	case V4L2_CID_MPEG_VIDEO_BITRATE:
 		ctx->params.bitrate = ctrl->val / 1000;
 		ctx->params.bitrate_changed = true;
@@ -2537,8 +2697,14 @@ static int coda_ctrls_setup(struct coda_ctx *ctx)
 		v4l2_ctrl_new_std(&ctx->ctrls, &coda_ctrl_ops,
 				  V4L2_CID_MIN_BUFFERS_FOR_CAPTURE,
 				  1, 1, 1, 1);
-		if (ctx->cvd->src_formats[0] == V4L2_PIX_FMT_H264)
+		if (ctx->cvd->src_formats[0] == V4L2_PIX_FMT_H264) {
 			coda_decode_ctrls(ctx);
+			/* only tested on CODA7542 */
+			if (ctx->dev->devtype->product == CODA_7542)
+				v4l2_ctrl_new_std(&ctx->ctrls, &coda_ctrl_ops,
+						  V4L2_CID_ROTATE, 0, 270, 90,
+						  0);
+		}
 
 		ctx->mb_err_cnt_ctrl = v4l2_ctrl_new_custom(&ctx->ctrls,
 						&coda_mb_err_cnt_ctrl_config,

@@ -2256,7 +2256,13 @@ static int coda_prepare_decode(struct coda_ctx *ctx)
 			reg_stride = CODA_CMD_DEC_PIC_ROT_STRIDE;
 		}
 		coda_write_base(ctx, q_data_dst, dst_buf, reg_addr);
-		coda_write(dev, q_data_dst->bytesperline, reg_stride);
+		/*
+		 * A quarter turn swaps width and height. Both are multiples of
+		 * 16, so the plane sizes and offsets stay the same.
+		 */
+		coda_write(dev, ctx->params.rot_mode & CODA_ROT_90 ?
+			   q_data_dst->height : q_data_dst->bytesperline,
+			   reg_stride);
 
 		rot_mode = CODA_ROT_MIR_ENABLE | ctx->params.rot_mode;
 	}
