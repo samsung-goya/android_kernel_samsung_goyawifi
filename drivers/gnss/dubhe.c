@@ -49,6 +49,7 @@
 
 #define DUBHE_MEAS_HDR_LEN	48
 #define DUBHE_MEAS_REC_LEN	72
+#define DUBHE_REC_GLONASS	1	/* system number in a record */
 
 /* Up to 30 satellites, with two records each */
 #define DUBHE_MAX_RX		(DUBHE_MEAS_HDR_LEN + \
@@ -58,12 +59,18 @@
 /* Messages to the receiver */
 #define DUBHE_MSG_CONFIG	0x00
 #define DUBHE_MSG_CONFIG_LEN	580
+#define DUBHE_MSG_CONTROL	0x01
+#define DUBHE_MSG_CONTROL_LEN	20
+#define DUBHE_CONTROL_GLONASS	17	/* 0: on, 1: off */
 #define DUBHE_MSG_CLOCK		0x1d
 #define DUBHE_MSG_CLOCK_LEN	12
 #define DUBHE_MSG_MEAS_ACK	0x1e
 #define DUBHE_MSG_MEAS_ACK_LEN	16
 #define DUBHE_MSG_AIDING	0x54
 #define DUBHE_MSG_AIDING_LEN	128
+#define DUBHE_MSG_ASSIST	0x56
+#define DUBHE_MSG_ASSIST_LEN	304
+#define DUBHE_ASSIST_SATELLITES	31
 
 /* Messages from the receiver */
 #define DUBHE_MSG_MEAS		0x37
@@ -76,12 +83,8 @@
 /* How long orbits and the time of the week are good for, in seconds */
 #define DUBHE_NAV_MAX_AGE	(4 * 3600)
 
-/*
- * The receiver looks for GLONASS satellites, and quickly for strong GPS ones,
- * only in the first seconds after its start.
- */
-#define DUBHE_QUICK_SEARCH_MS	15000
-#define DUBHE_STRONG_SIGNAL	300	/* 0.1 dB-Hz */
+/* How often to ask for a new search when satellites are missing */
+#define DUBHE_SEARCH_MS		60000
 
 #define DUBHE_START_TRIES	3
 #define DUBHE_TIMEOUT		msecs_to_jiffies(2000)
@@ -112,7 +115,7 @@ struct dubhe {
 	bool escape;
 	unsigned int rx_len;
 	u32 last_msec;
-	bool sky_seen;			/* had a signal since the last start */
+	u32 search_msec;		/* last search, or nothing missing */
 	u8 rx[DUBHE_MAX_RX];
 
 	time64_t nav_time;		/* time since boot of the last update */
@@ -229,34 +232,66 @@ static int dubhe_send_aiding(struct dubhe *dubhe)
 	return dubhe_send(dubhe, DUBHE_MSG_CLOCK, clock, sizeof(clock));
 }
 
-/*
- * If the receiver was started without a view of the sky, its quick search was
- * in vain. Start it again as soon as there is a strong signal.
- */
-static void dubhe_check_sky(struct dubhe *dubhe, const u8 *msg,
-			    unsigned int len, u32 msec)
+static void dubhe_search_gps(struct dubhe *dubhe)
+{
+	u8 msg[DUBHE_MSG_ASSIST_LEN] = {};
+
+	put_unaligned_le32(DUBHE_ASSIST_SATELLITES, msg + 8);
+	/* One list: satellites to be searched for, GPS, all of them */
+	put_unaligned_le32(1, msg + 12);
+	put_unaligned_le32(U32_MAX, msg + 24);
+	dubhe_send(dubhe, DUBHE_MSG_ASSIST, msg, sizeof(msg));
+}
+
+static void dubhe_search_glonass(struct dubhe *dubhe)
+{
+	u8 msg[DUBHE_MSG_CONTROL_LEN] = {};
+
+	put_unaligned_le32(DUBHE_CONTROL_GLONASS, msg + 8);
+	dubhe_send(dubhe, DUBHE_MSG_CONTROL, msg, sizeof(msg));
+}
+
+static bool dubhe_has_glonass(const u8 *msg, unsigned int len)
 {
 	unsigned int pos;
 
-	if (dubhe->sky_seen)
-		return;
-
 	for (pos = DUBHE_MEAS_HDR_LEN; pos + DUBHE_MEAS_REC_LEN <= len;
 	     pos += DUBHE_MEAS_REC_LEN) {
-		/* Number of data bits and signal strength */
-		if (!msg[pos + 6])
-			continue;
-		if (msec < DUBHE_QUICK_SEARCH_MS) {
-			dubhe->sky_seen = true;
-			return;
-		}
-		if (get_unaligned_le16(msg + pos + 12) >= DUBHE_STRONG_SIGNAL) {
-			dubhe->sky_seen = true;
-			dev_dbg(&dubhe->serdev->dev, "sky in view, restarting\n");
-			schedule_work(&dubhe->start_work);
-			return;
-		}
+		/* System and number of data bits */
+		if (msg[pos + 4] == DUBHE_REC_GLONASS && msg[pos + 6])
+			return true;
 	}
+
+	return false;
+}
+
+/*
+ * The receiver almost stops searching for GPS satellites after some time
+ * without any, and switches GLONASS off when it has searched all channels in
+ * vain. Ask it to search again. Satellites being tracked are not affected, and
+ * switching GLONASS on does nothing if it still is on. Like the vendor
+ * software, wait for a position before that.
+ */
+static void dubhe_check_search(struct dubhe *dubhe, const u8 *msg,
+			       unsigned int len, u32 msec)
+{
+	bool fix = dubhe->nav.fix.valid;
+
+	if (fix && dubhe_has_glonass(msg, len)) {
+		dubhe->search_msec = msec;
+		return;
+	}
+
+	if (msec - dubhe->search_msec < DUBHE_SEARCH_MS)
+		return;
+
+	dubhe->search_msec = msec;
+	dev_dbg(&dubhe->serdev->dev, "searching for %s\n",
+		fix ? "GLONASS" : "GPS");
+	if (fix)
+		dubhe_search_glonass(dubhe);
+	else
+		dubhe_search_gps(dubhe);
 }
 
 static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
@@ -274,18 +309,14 @@ static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
 	/* Reports are repeated several times a second */
 	if (msec - dubhe->last_msec < 900)
 		return;
-
-	/* The receiver was started again */
-	if (msec < dubhe->last_msec)
-		dubhe_nav_restart(&dubhe->nav);
 	dubhe->last_msec = msec;
-
-	dubhe_check_sky(dubhe, msg, len, msec);
 
 	nmea_len = dubhe_nav_update(&dubhe->nav, msg, len,
 				    ktime_to_ms(ktime_get_boottime()));
 	dubhe->nav_time = ktime_get_boottime_seconds();
 	gnss_insert_raw(dubhe->gdev, dubhe->nav.nmea, nmea_len);
+
+	dubhe_check_search(dubhe, msg, len, msec);
 }
 
 static void dubhe_handle_msg(struct dubhe *dubhe)
@@ -571,8 +602,7 @@ static int dubhe_power_on(struct dubhe *dubhe)
 
 	WRITE_ONCE(dubhe->stopping, false);
 	dubhe->last_msec = 0;
-	dubhe->sky_seen = false;
-	enable_work(&dubhe->start_work);
+	dubhe->search_msec = 0;
 
 	/* Loading the firmware takes over ten seconds */
 	schedule_work(&dubhe->start_work);
@@ -586,7 +616,7 @@ static void dubhe_power_off(struct dubhe *dubhe)
 	complete(&dubhe->req_done);
 	complete(&dubhe->ready);
 	complete(&dubhe->running);
-	disable_work_sync(&dubhe->start_work);
+	cancel_work_sync(&dubhe->start_work);
 
 	serdev_device_close(dubhe->serdev);
 	gpiod_set_value_cansleep(dubhe->reset, 1);
@@ -640,7 +670,6 @@ static int dubhe_probe(struct serdev_device *serdev)
 	dubhe->serdev = serdev;
 	dubhe_nav_init(&dubhe->nav);
 	INIT_WORK(&dubhe->start_work, dubhe_start_work);
-	disable_work(&dubhe->start_work);	/* until powered on */
 	init_completion(&dubhe->req_done);
 	init_completion(&dubhe->ready);
 	init_completion(&dubhe->running);
