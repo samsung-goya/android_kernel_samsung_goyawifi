@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/gnss/marvell,dubhe-gnss.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Marvell Dubhe GNSS Receiver
+
+maintainers:
+  - jakaco <83722848+jakaco@users.noreply.github.com>
+
+description:
+  GPS and GLONASS receiver with a UART interface. It has no program storage and
+  is loaded with its firmware by the host each time it is powered on.
+
+allOf:
+  - $ref: gnss-common.yaml#
+  - $ref: /schemas/serial/serial-peripheral-props.yaml#
+
+properties:
+  compatible:
+    const: marvell,dubhe-gnss
+
+  vcc-supply:
+    description: Main 1.8 V supply.
+
+  reset-gpios:
+    maxItems: 1
+
+  wakeup-gpios:
+    maxItems: 1
+    description: A pulse on this line turns the receiver on.
+
+required:
+  - compatible
+  - vcc-supply
+  - reset-gpios
+  - wakeup-gpios
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    serial {
+        gnss {
+            compatible = "marvell,dubhe-gnss";
+            vcc-supply = <&ldo13>;
+            reset-gpios = <&gpio 5 GPIO_ACTIVE_LOW>;
+            wakeup-gpios = <&gpio 52 GPIO_ACTIVE_HIGH>;
+        };
+    };
