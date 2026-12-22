@@ -91,7 +91,9 @@ struct dubhe_pvt {
 	bool tracking;
 	u8 misfits;
 	u32 msec;
-	bool have_pos;		/* the position in x is, or was, right */
+	/* Position at the last fix */
+	bool have_ref;
+	double ref_pos[3];
 	double x[DUBHE_NUM_STATES];
 	double p[DUBHE_NUM_STATES][DUBHE_NUM_STATES];
 	/* Scratch space for each satellite */

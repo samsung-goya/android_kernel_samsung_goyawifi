@@ -516,7 +516,8 @@ static void glo_add_obs(struct dubhe_nav *nav, unsigned int idx, const u8 *rec,
 	obs->glo_ms = time;
 	obs->chips = chips;
 	obs->frac = get_unaligned_le32(rec + 16) >> 1;
-	obs->doppler = get_unaligned_le32(rec + 24);
+	/* In units five times as large as for GPS */
+	obs->doppler = 5 * get_unaligned_le32(rec + 24);
 	obs->msec = msec;
 }
 

@@ -53,6 +53,7 @@
 #define DRIFT_VAR	10.0
 #define DELAY_VAR	1e-4
 #define RATE_DEV	0.1
+#define START_RATE_DEV	1.0
 #define RANGE_DEV	30.0
 #define OUTLIER_DEV	3.0
 #define MAX_POS_DEV	100.0
@@ -558,6 +559,8 @@ static u16 dop(double x)
 static bool acquire(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 		    unsigned int num, const struct dubhe_iono *iono, double t0)
 {
+	static const u8 pos[4] = { X_POS, X_POS + 1, X_POS + 2, X_CLOCK };
+	static const u8 rate[4] = { X_VEL, X_VEL + 1, X_VEL + 2, X_DRIFT };
 	double x[4] = {}, d[4], worst, a, lat, lon, h;
 	unsigned int i, used = num, drop;
 	int k, j;
@@ -611,14 +614,19 @@ static bool acquire(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 	for (k = 0; k < 3; k++) {
 		pvt->x[X_POS + k] = x[k];
 		pvt->x[X_VEL + k] = d[k];
-		pvt->p[X_POS + k][X_POS + k] = 100 * 100;
-		pvt->p[X_VEL + k][X_VEL + k] = 5 * 5;
 	}
 	pvt->x[X_CLOCK] = x[3];
 	pvt->x[X_DRIFT] = d[3];
 	pvt->x[X_DELAY] = GLO_DELAY;
-	pvt->p[X_CLOCK][X_CLOCK] = 100 * 100;
-	pvt->p[X_DRIFT][X_DRIFT] = 10 * 10;
+	/* How good this is depends on where the satellites are */
+	for (k = 0; k < 4; k++) {
+		for (j = 0; j < 4; j++) {
+			a = pvt->n[k][4 + j];
+			pvt->p[pos[k]][pos[j]] = a * RANGE_DEV * RANGE_DEV;
+			pvt->p[rate[k]][rate[j]] = a * START_RATE_DEV *
+						   START_RATE_DEV;
+		}
+	}
 	pvt->p[X_DELAY][X_DELAY] = GLO_DELAY_DEV * GLO_DELAY_DEV;
 	pvt->misfits = 0;
 
@@ -799,7 +807,7 @@ unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt,
 	unsigned int i, j, k, n = 0;
 	bool have_time = false;
 
-	for (j = 0; pvt->have_pos && j < 2; j++) {
+	for (j = 0; pvt->have_ref && j < 2; j++) {
 		/* First find the time of reception, then use it */
 		for (i = 0; i < num; i++) {
 			if (obs[i].partial != !!j || (j && !have_time) ||
@@ -810,7 +818,7 @@ unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt,
 			t = j ? rx - 0.075 : code;
 			sat_pos(obs[i].eph, t, pos, &clk);
 			for (k = 0; k < 3; k++)
-				pos[k] -= pvt->x[k];
+				pos[k] -= pvt->ref_pos[k];
 			travel = m_sqrt(m_dot(pos, pos)) / LIGHT_SPEED - clk;
 			if (!j) {
 				rx = code + travel;
@@ -970,5 +978,8 @@ void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 	fix->tow_ms = msec - m_round(x[X_CLOCK] / LIGHT_SPEED * 1000);
 	fix->num_used = used;
 	fix->valid = true;
-	pvt->have_pos = true;
+
+	for (k = 0; k < 3; k++)
+		pvt->ref_pos[k] = x[k];
+	pvt->have_ref = true;
 }
