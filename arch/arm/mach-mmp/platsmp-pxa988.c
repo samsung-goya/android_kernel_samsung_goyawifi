@@ -3,7 +3,6 @@
  * Marvell PXA988/PXA986 SMP support
  */
 
-#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -12,7 +11,8 @@
 #include <linux/smp.h>
 #include <linux/soc/mmp/pxa988-pm.h>
 
-#include <asm/proc-fns.h>
+#include <asm/cacheflush.h>
+#include <asm/cp15.h>
 #include <asm/smp_plat.h>
 #include <asm/smp_scu.h>
 
@@ -31,32 +31,39 @@ static void __iomem *apmu_base;
 static void __iomem *ciu_base;
 
 #ifdef CONFIG_HOTPLUG_CPU
-static DECLARE_COMPLETION(cpu_killed);
-
 static int pxa988_cpu_kill(unsigned int cpu)
 {
+	unsigned int retries = 1000;
 	u32 val;
 
-	if (!wait_for_completion_timeout(&cpu_killed, msecs_to_jiffies(5000)))
+	if (!scu_base || !apmu_base)
 		return 0;
 
-	if (apmu_base) {
-		val = readl_relaxed(apmu_base + APMU_CC2_AP);
-		val |= PXA988_CPU_CORE_RST(cpu) |
-		       PXA988_CPU_DBG_RST(cpu) |
-		       PXA988_CPU_WDOG_RST(cpu);
-		writel_relaxed(val, apmu_base + APMU_CC2_AP);
+	/* Wait until its cache is clean and no longer coherent. */
+	while (scu_get_cpu_power_mode(scu_base, cpu) != SCU_PM_POWEROFF) {
+		if (!--retries)
+			return 0;
+		udelay(10);
 	}
+
+	val = readl_relaxed(apmu_base + APMU_CC2_AP);
+	val |= PXA988_CPU_CORE_RST(cpu) |
+	       PXA988_CPU_DBG_RST(cpu) |
+	       PXA988_CPU_WDOG_RST(cpu);
+	writel_relaxed(val, apmu_base + APMU_CC2_AP);
 
 	return 1;
 }
 
 static void pxa988_cpu_die(unsigned int cpu)
 {
-	complete(&cpu_killed);
+	/* This can be reset as soon as the SCU says it is off. */
+	v7_exit_coherency_flush(louis);
+	if (scu_base)
+		scu_power_mode(scu_base, SCU_PM_POWEROFF);
 
 	for (;;)
-		cpu_do_idle();
+		wfi();
 }
 #endif
 
@@ -88,9 +95,8 @@ static int pxa988_boot_secondary(unsigned int cpu, struct task_struct *idle)
 	if (!apmu_base || !ciu_base)
 		return -ENODEV;
 
-#ifdef CONFIG_HOTPLUG_CPU
-	reinit_completion(&cpu_killed);
-#endif
+	if (scu_base)
+		scu_cpu_power_enable(scu_base, cpu);
 
 	if (pxa988_get_reset_entry_phys()) {
 		pxa988_set_reset_handler(cpu, __pa_symbol(secondary_startup));
