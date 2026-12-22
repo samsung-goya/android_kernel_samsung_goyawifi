@@ -1008,6 +1008,9 @@
 &uart1 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&uart1_pins &gps_pins>;
+	/* The 117 MHz parent really runs at half that rate; use the UART PLL */
+	assigned-clocks = <&apbc PXA988_CLK_UART1>;
+	assigned-clock-rates = <14745600>;
 	status = "okay";
 };
 
