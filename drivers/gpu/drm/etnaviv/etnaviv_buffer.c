@@ -287,10 +287,24 @@ void etnaviv_buffer_queue(struct etnaviv_gpu *gpu, u32 exec_state,
 	bool switch_mmu_context = gpu->mmu_context != mmu_context;
 	unsigned int new_flush_seq = READ_ONCE(mmu_context->flush_seq);
 	bool need_flush = switch_mmu_context || gpu->flush_seq != new_flush_seq;
+	bool select_3d = false;
 	bool has_blt = !!(gpu->identity.minor_features5 &
 			  chipMinorFeatures5_BLT_ENGINE);
 
 	lockdep_assert_held(&gpu->lock);
+
+	/*
+	 * Cores with both pipes ignore a MMUv2 configuration load while the 2D
+	 * pipe is selected, so the job would run on the previous page tables.
+	 * Select the 3D pipe first, also when the current pipe is unknown.
+	 */
+	if (need_flush && gpu->exec_state != ETNA_PIPE_3D &&
+	    mmu_context->global->version == ETNAVIV_IOMMU_V2 &&
+	    gpu->identity.features & chipFeatures_PIPE_2D &&
+	    gpu->identity.features & chipFeatures_PIPE_3D) {
+		select_3d = true;
+		switch_context = exec_state != ETNA_PIPE_3D;
+	}
 
 	if (drm_debug_enabled(DRM_UT_DRIVER))
 		etnaviv_buffer_dump(gpu, buffer, 0, 0x50);
@@ -319,6 +333,8 @@ void etnaviv_buffer_queue(struct etnaviv_gpu *gpu, u32 exec_state,
 		}
 
 		/* pipe switch commands */
+		if (select_3d)
+			extra_dwords += 4;
 		if (switch_context)
 			extra_dwords += 4;
 
@@ -338,6 +354,11 @@ void etnaviv_buffer_queue(struct etnaviv_gpu *gpu, u32 exec_state,
 
 			gpu->mmu_context = etnaviv_iommu_context_get(mmu_context);
 			etnaviv_iommu_context_put(old_context);
+		}
+
+		if (select_3d) {
+			etnaviv_cmd_select_pipe(gpu, buffer, ETNA_PIPE_3D);
+			gpu->exec_state = ETNA_PIPE_3D;
 		}
 
 		if (need_flush) {
