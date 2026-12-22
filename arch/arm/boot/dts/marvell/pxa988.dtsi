@@ -104,6 +104,9 @@
 			clocks = <&apmu PXA988_CLK_GC>,
 				 <&apmu PXA988_CLK_GC_ACLK>;
 			clock-names = "core", "bus";
+			assigned-clocks = <&apmu PXA988_CLK_GC>,
+					  <&apmu PXA988_CLK_GC_ACLK>;
+			assigned-clock-rates = <624000000>, <416000000>;
 			power-domains = <&apmu PXA988_POWER_DOMAIN_GPU>;
 			#cooling-cells = <2>;
 		};
