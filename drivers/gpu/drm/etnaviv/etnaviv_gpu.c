@@ -525,9 +525,10 @@ static void etnaviv_gpu_update_clock(struct etnaviv_gpu *gpu)
 	/*
 	 * Choose number of wait cycles to target a ~30us (1/32768) max latency
 	 * until new work is picked up by the FE when it polls in the idle loop.
+	 * The FE counts the wait in units of 64 core clocks.
 	 * If the GPU base frequency is unknown use 200 wait cycles.
 	 */
-	gpu->fe_waitcycles = clamp(gpu->base_rate_core >> (15 - gpu->freq_scale),
+	gpu->fe_waitcycles = clamp(gpu->base_rate_core >> (21 + gpu->freq_scale),
 				   200UL, 0xffffUL);
 }
 
