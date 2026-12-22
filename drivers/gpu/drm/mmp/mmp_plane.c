@@ -22,16 +22,14 @@ static const u32 mmp_primary_formats[] = {
 	DRM_FORMAT_BGR565,
 };
 
+/*
+ * Planar only. With packed formats the video layer shows the last 1 KiB of
+ * every 4 KiB it fetches as a frozen pixel, and NV12 comes out solid green.
+ * No register setting found so far avoids either.
+ */
 static const u32 mmp_overlay_formats[] = {
-	DRM_FORMAT_XRGB8888,
-	DRM_FORMAT_XBGR8888,
-	DRM_FORMAT_RGB565,
-	DRM_FORMAT_BGR565,
-	DRM_FORMAT_UYVY,
-	DRM_FORMAT_YUYV,
 	DRM_FORMAT_YUV420,
 	DRM_FORMAT_YVU420,
-	DRM_FORMAT_NV12,
 };
 
 static u32 mmp_plane_fmt_bits(u32 fourcc, bool is_video)
@@ -39,7 +37,6 @@ static u32 mmp_plane_fmt_bits(u32 fourcc, bool is_video)
 	u32 hw_fmt = MMP_FMT_RGBA888;
 	bool swaprb = false;
 	bool swapuv = false;
-	bool swapyu = false;
 	bool csc = false;
 	u32 val;
 
@@ -60,15 +57,6 @@ static u32 mmp_plane_fmt_bits(u32 fourcc, bool is_video)
 	case DRM_FORMAT_BGR565:
 		hw_fmt = MMP_FMT_RGB565;
 		break;
-	case DRM_FORMAT_UYVY:
-		hw_fmt = MMP_FMT_YUV422PACK;
-		csc = true;
-		break;
-	case DRM_FORMAT_YUYV:
-		hw_fmt = MMP_FMT_YUV422PACK;
-		swapyu = true;
-		csc = true;
-		break;
 	case DRM_FORMAT_YUV420:
 		hw_fmt = MMP_FMT_YUV420PLANAR;
 		csc = true;
@@ -76,10 +64,6 @@ static u32 mmp_plane_fmt_bits(u32 fourcc, bool is_video)
 	case DRM_FORMAT_YVU420:
 		hw_fmt = MMP_FMT_YUV420PLANAR;
 		swapuv = true;
-		csc = true;
-		break;
-	case DRM_FORMAT_NV12:
-		hw_fmt = MMP_FMT_YUV420SEMIPLANAR;
 		csc = true;
 		break;
 	default:
@@ -92,8 +76,6 @@ static u32 mmp_plane_fmt_bits(u32 fourcc, bool is_video)
 			val |= CFG_DMA_SWAPRB;
 		if (swapuv)
 			val |= CFG_DMA_SWAPUV;
-		if (swapyu)
-			val |= CFG_DMA_SWAPYU;
 		if (csc)
 			val |= CFG_YUV2RGB_DMA;
 	} else {
@@ -102,8 +84,6 @@ static u32 mmp_plane_fmt_bits(u32 fourcc, bool is_video)
 			val |= CFG_GRA_SWAPRB;
 		if (swapuv)
 			val |= CFG_GRA_SWAPUV;
-		if (swapyu)
-			val |= CFG_GRA_SWAPYU;
 		if (csc)
 			val |= CFG_YUV2RGB_GRA;
 	}
@@ -118,6 +98,8 @@ static int mmp_plane_atomic_check(struct drm_plane *plane,
 		drm_atomic_get_new_plane_state(state, plane);
 	struct mmp_plane *mplane = to_mmp_plane(plane);
 	struct drm_crtc_state *crtc_state;
+	int min_scale = DRM_PLANE_NO_SCALING;
+	int max_scale = DRM_PLANE_NO_SCALING;
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
@@ -126,10 +108,30 @@ static int mmp_plane_atomic_check(struct drm_plane *plane,
 	if (!crtc_state)
 		return -EINVAL;
 
+	/*
+	 * The video layer has a scaler; the graphics layer is used 1:1.
+	 * Scales are source/destination in 16.16. From 2:1 horizontally the
+	 * layer also needs the first zoom stage, which halves the width, so
+	 * downscaling stops short of 4:1.
+	 */
+	if (mplane->is_video) {
+		min_scale = DRM_PLANE_NO_SCALING / 8;
+		max_scale = 4 * DRM_PLANE_NO_SCALING - 1;
+	}
+
 	return drm_atomic_helper_check_plane_state(new_state, crtc_state,
-						   DRM_PLANE_NO_SCALING,
-						   DRM_PLANE_NO_SCALING,
+						   min_scale, max_scale,
 						   mplane->is_video, true);
+}
+
+static void mmp_plane_hw_disable(struct mmp_plane *mplane)
+{
+	struct mmp_drm *mmp = to_mmp_drm(mplane->base.dev);
+	u32 ctrl0;
+
+	ctrl0 = readl_relaxed(mmp->regs + LCD_SPU_DMA_CTRL0);
+	ctrl0 &= ~(mplane->is_video ? CFG_DMA_ENA : CFG_GRA_ENA);
+	writel(ctrl0, mmp->regs + LCD_SPU_DMA_CTRL0);
 }
 
 static void mmp_plane_atomic_update(struct drm_plane *plane,
@@ -144,8 +146,15 @@ static void mmp_plane_atomic_update(struct drm_plane *plane,
 	dma_addr_t paddr;
 	u32 ctrl0;
 
-	if (!fb || !new_state->visible)
+	if (!fb)
 		return;
+
+	/* Clipped away entirely: stop the DMA instead of leaving it on screen */
+	if (!new_state->visible) {
+		if (new_state->crtc->state->active)
+			mmp_plane_hw_disable(mplane);
+		return;
+	}
 
 	src_w = drm_rect_width(&new_state->src) >> 16;
 	src_h = drm_rect_height(&new_state->src) >> 16;
@@ -184,6 +193,12 @@ static void mmp_plane_atomic_update(struct drm_plane *plane,
 		writel_relaxed((dst_h << 16) | dst_w,
 			       mmp->regs + LCD_SPU_DZM_HPXL_VLN);
 
+		ctrl0 = readl_relaxed(mmp->regs + LCD_AFA_ALL2ONE);
+		ctrl0 &= ~CFG_PN_DMA_HALF_WIDTH;
+		if (src_w / 2 >= dst_w)
+			ctrl0 |= CFG_PN_DMA_HALF_WIDTH;
+		writel_relaxed(ctrl0, mmp->regs + LCD_AFA_ALL2ONE);
+
 		ctrl0 = readl_relaxed(mmp->regs + LCD_SPU_DMA_CTRL0);
 		ctrl0 &= ~CFG_DMA_FMT_MASK;
 		ctrl0 |= mmp_plane_fmt_bits(fb->format->format, true) |
@@ -212,19 +227,16 @@ static void mmp_plane_atomic_update(struct drm_plane *plane,
 static void mmp_plane_atomic_disable(struct drm_plane *plane,
 				     struct drm_atomic_commit *state)
 {
-	struct mmp_plane *mplane = to_mmp_plane(plane);
-	struct mmp_drm *mmp = to_mmp_drm(plane->dev);
-	u32 ctrl0;
+	struct drm_plane_state *old_state =
+		drm_atomic_get_old_plane_state(state, plane);
 
-	if (!plane->state->crtc || !plane->state->crtc->state->active)
+	/* plane->state->crtc is already NULL here; a CRTC that is off has its
+	 * clocks gated and has already stopped both DMA layers.
+	 */
+	if (!old_state->crtc || !old_state->crtc->state->active)
 		return;
 
-	ctrl0 = readl_relaxed(mmp->regs + LCD_SPU_DMA_CTRL0);
-	if (mplane->is_video)
-		ctrl0 &= ~CFG_DMA_ENA;
-	else
-		ctrl0 &= ~CFG_GRA_ENA;
-	writel(ctrl0, mmp->regs + LCD_SPU_DMA_CTRL0);
+	mmp_plane_hw_disable(to_mmp_plane(plane));
 }
 
 static const struct drm_plane_helper_funcs mmp_plane_helper_funcs = {

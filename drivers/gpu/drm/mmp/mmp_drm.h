@@ -107,6 +107,10 @@
 #define  CFG_BOUNDARY_1KB		BIT(5)
 #define  CFG_CYC_BURST_LEN16		BIT(4)
 
+#define LCD_AFA_ALL2ONE			0x01e8
+/* halve the video layer's width ahead of its scaler */
+#define  CFG_PN_DMA_HALF_WIDTH		BIT(20)
+
 #define SPU_IRQ_ENA			0x01c0
 #define SPU_IRQ_ISR			0x01c4
 #define  GRA_FRAME_IRQ0_ENA		BIT(27)

@@ -37,6 +37,14 @@ static const struct drm_mode_config_funcs mmp_mode_config_funcs = {
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
+/*
+ * Planes must be programmed after the CRTC is enabled: with its clocks gated
+ * the register writes are lost and the layers stay off after DPMS or resume.
+ */
+static const struct drm_mode_config_helper_funcs mmp_mode_config_helpers = {
+	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+};
+
 static int mmp_gem_dma_dumb_create(struct drm_file *file,
 				   struct drm_device *drm,
 				   struct drm_mode_create_dumb *args)
@@ -81,6 +89,7 @@ static int mmp_drm_bind(struct device *dev)
 	drm->mode_config.max_width = 2048;
 	drm->mode_config.max_height = 2048;
 	drm->mode_config.funcs = &mmp_mode_config_funcs;
+	drm->mode_config.helper_private = &mmp_mode_config_helpers;
 
 	ret = component_bind_all(dev, drm);
 	if (ret)
