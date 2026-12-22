@@ -354,8 +354,14 @@ void coda_fill_bitstream(struct coda_ctx *ctx, struct list_head *buffer_list)
 			 * prefetcher has at least 2 256 bytes periods beyond
 			 * the first buffer to fetch, we can safely stop queuing
 			 * in order to limit the decoder drain latency.
+			 *
+			 * With very small frames the read pointer can already
+			 * be well past the first buffer. Keep queuing until
+			 * there is also enough unread data for the next
+			 * picture run, or decoding deadlocks.
 			 */
-			if (coda_bitstream_can_fetch_past(ctx, meta->end))
+			if (coda_bitstream_can_fetch_past(ctx, meta->end) &&
+			    coda_get_bitstream_payload(ctx) >= 512)
 				break;
 		}
 
