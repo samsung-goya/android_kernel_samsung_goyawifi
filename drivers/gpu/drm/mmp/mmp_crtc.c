@@ -9,10 +9,29 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_crtc_helper.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_vblank.h>
 
 #include "mmp_drm.h"
+
+/* The order of the two layers and how they are blended */
+static u32 mmp_crtc_dma_ctrl1(struct mmp_drm *mmp)
+{
+	const struct drm_plane_state *gra = mmp->primary.base.state;
+	const struct drm_plane_state *vid = mmp->overlay.base.state;
+
+	if (!gra->fb || gra->zpos <= vid->zpos)
+		return LCD_DMA_CTRL1_DEFAULT | CFG_ALPHA_MODE_CFG | CFG_ALPHA(255);
+
+	if (gra->fb->format->has_alpha &&
+	    gra->pixel_blend_mode == DRM_MODE_BLEND_COVERAGE)
+		return LCD_DMA_CTRL1_DEFAULT | CFG_ALPHA_MODE_GRA;
+
+	return LCD_DMA_CTRL1_DEFAULT | CFG_ALPHA_MODE_CFG | CFG_ALPHA(0);
+}
 
 static void mmp_crtc_write_irq_ena(struct mmp_drm *mmp, u32 val)
 {
@@ -71,6 +90,7 @@ irqreturn_t mmp_crtc_irq_handler(int irq, void *data)
 
 		spin_lock_irqsave(&mmp->drm.event_lock, flags);
 		if (mmp->event) {
+			writel(mmp->dma_ctrl1, mmp->regs + LCD_SPU_DMA_CTRL1);
 			drm_crtc_send_vblank_event(&mmp->crtc, mmp->event);
 			mmp->event = NULL;
 			drm_crtc_vblank_put(&mmp->crtc);
@@ -169,7 +189,7 @@ static void mmp_crtc_atomic_enable(struct drm_crtc *crtc,
 	writel_relaxed(CFG_CYC_BURST_LEN16, mmp->regs + SPU_IOPAD_CONTROL);
 	writel_relaxed(0, mmp->regs + LCD_SPU_BLANKCOLOR);
 	writel_relaxed(0, mmp->regs + LCD_CFG_GRA_START_ADDR1);
-	writel_relaxed(LCD_DMA_CTRL1_DEFAULT, mmp->regs + LCD_SPU_DMA_CTRL1);
+	writel_relaxed(mmp_crtc_dma_ctrl1(mmp), mmp->regs + LCD_SPU_DMA_CTRL1);
 
 	val = readl_relaxed(mmp->regs + LCD_SPU_DMA_CTRL0);
 	val |= CFG_ARBFAST_ENA | CFG_GRA_HSMOOTH;
@@ -259,23 +279,51 @@ static void mmp_crtc_atomic_disable(struct drm_crtc *crtc,
 	clk_disable_unprepare(mmp->axi_clk);
 }
 
+static void mmp_crtc_atomic_begin(struct drm_crtc *crtc,
+				  struct drm_atomic_commit *state)
+{
+	struct mmp_drm *mmp = to_mmp_drm(crtc->dev);
+	const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
+	unsigned int us;
+
+	if (readl_relaxed(mmp->regs + LCD_SPU_DMA_CTRL1) ==
+	    mmp_crtc_dma_ctrl1(mmp))
+		return;
+
+	/*
+	 * The planes change at the next vsync, but the blending changes at
+	 * once, so the interrupt at the end of the frame does that. Program
+	 * the planes after the blanking period, or they would be a frame
+	 * ahead of it.
+	 */
+	drm_crtc_wait_one_vblank(crtc);
+	us = DIV_ROUND_UP((mode->vtotal - mode->vdisplay) * mode->htotal * 1000,
+			  mode->clock);
+	usleep_range(us, us + 100);
+}
+
 static void mmp_crtc_atomic_flush(struct drm_crtc *crtc,
 				  struct drm_atomic_commit *state)
 {
 	struct mmp_drm *mmp = to_mmp_drm(crtc->dev);
 	struct drm_pending_vblank_event *event = crtc->state->event;
+	u32 dma_ctrl1 = mmp_crtc_dma_ctrl1(mmp);
 	unsigned long flags;
 
-	if (!event)
+	if (!event) {
+		writel(dma_ctrl1, mmp->regs + LCD_SPU_DMA_CTRL1);
 		return;
+	}
 
 	crtc->state->event = NULL;
 
 	if (drm_crtc_vblank_get(crtc) == 0) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		mmp->dma_ctrl1 = dma_ctrl1;
 		mmp->event = event;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	} else {
+		writel(dma_ctrl1, mmp->regs + LCD_SPU_DMA_CTRL1);
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		drm_crtc_send_vblank_event(crtc, event);
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
@@ -285,6 +333,7 @@ static void mmp_crtc_atomic_flush(struct drm_crtc *crtc,
 static const struct drm_crtc_helper_funcs mmp_crtc_helper_funcs = {
 	.atomic_enable = mmp_crtc_atomic_enable,
 	.atomic_disable = mmp_crtc_atomic_disable,
+	.atomic_begin = mmp_crtc_atomic_begin,
 	.atomic_flush = mmp_crtc_atomic_flush,
 };
 

@@ -83,7 +83,11 @@
 
 #define LCD_SPU_DMA_CTRL1		0x0194
 #define  CFG_VSYNC_INV			BIT(27)
-#define  LCD_DMA_CTRL1_DEFAULT		(0x2032ff81 | CFG_VSYNC_INV)
+/* how the video and graphics layers mix; takes effect at once, not at vsync */
+#define  CFG_ALPHA_MODE_GRA		(0x1 << 16)
+#define  CFG_ALPHA_MODE_CFG		(0x2 << 16)
+#define  CFG_ALPHA(video)		((video) << 8)
+#define  LCD_DMA_CTRL1_DEFAULT		(0x20300081 | CFG_VSYNC_INV)
 
 #define LCD_CFG_SCLK_DIV		0x01a8
 #define  SCLK_SOURCE_SELECT_MASK	GENMASK(31, 30)
@@ -104,6 +108,7 @@
 #define  CFG_DUMB_ENA			BIT(0)
 
 #define SPU_IOPAD_CONTROL		0x01bc
+#define  CFG_CSC_BT709			BIT(9)
 #define  CFG_BOUNDARY_1KB		BIT(5)
 #define  CFG_CYC_BURST_LEN16		BIT(4)
 
@@ -256,6 +261,7 @@ struct mmp_drm {
 
 	struct mmp_dsi *dsi;
 	struct drm_pending_vblank_event *event;
+	u32 dma_ctrl1;		/* written together with the event */
 	unsigned long dsi_bitclk_hz;
 };
 

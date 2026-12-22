@@ -7,6 +7,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -18,6 +19,8 @@
 static const u32 mmp_primary_formats[] = {
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_ABGR8888,
 	DRM_FORMAT_RGB565,
 	DRM_FORMAT_BGR565,
 };
@@ -199,6 +202,12 @@ static void mmp_plane_atomic_update(struct drm_plane *plane,
 			ctrl0 |= CFG_PN_DMA_HALF_WIDTH;
 		writel_relaxed(ctrl0, mmp->regs + LCD_AFA_ALL2ONE);
 
+		ctrl0 = readl_relaxed(mmp->regs + SPU_IOPAD_CONTROL);
+		ctrl0 &= ~CFG_CSC_BT709;
+		if (new_state->color_encoding == DRM_COLOR_YCBCR_BT709)
+			ctrl0 |= CFG_CSC_BT709;
+		writel_relaxed(ctrl0, mmp->regs + SPU_IOPAD_CONTROL);
+
 		ctrl0 = readl_relaxed(mmp->regs + LCD_SPU_DMA_CTRL0);
 		ctrl0 &= ~CFG_DMA_FMT_MASK;
 		ctrl0 |= mmp_plane_fmt_bits(fb->format->format, true) |
@@ -279,5 +288,26 @@ int mmp_plane_init(struct mmp_drm *mmp, struct mmp_plane *mplane,
 		return ret;
 
 	drm_plane_helper_add(&mplane->base, &mmp_plane_helper_funcs);
-	return 0;
+
+	/* The video layer is on top unless userspace says otherwise */
+	ret = drm_plane_create_zpos_property(&mplane->base, mplane->is_video,
+					     0, 1);
+	if (ret)
+		return ret;
+
+	if (mplane->is_video)
+		return drm_plane_create_color_properties(&mplane->base,
+				BIT(DRM_COLOR_YCBCR_BT601) |
+				BIT(DRM_COLOR_YCBCR_BT709),
+				BIT(DRM_COLOR_YCBCR_LIMITED_RANGE),
+				DRM_COLOR_YCBCR_BT601,
+				DRM_COLOR_YCBCR_LIMITED_RANGE);
+
+	/*
+	 * The hardware multiplies by alpha itself. It uses alpha only where
+	 * the video layer is below; anywhere else pixels are shown as opaque.
+	 */
+	return drm_plane_create_blend_mode_property(&mplane->base,
+				BIT(DRM_MODE_BLEND_PIXEL_NONE) |
+				BIT(DRM_MODE_BLEND_COVERAGE));
 }
