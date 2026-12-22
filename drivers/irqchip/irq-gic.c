@@ -820,6 +820,8 @@ static int gic_set_affinity(struct irq_data *d, const struct cpumask *mask_val,
 	return IRQ_SET_MASK_OK_DONE;
 }
 
+void (*gic_post_ipi_hook)(const struct cpumask *mask);
+
 static void gic_ipi_send_mask(struct irq_data *d, const struct cpumask *mask)
 {
 	int cpu;
@@ -848,6 +850,9 @@ static void gic_ipi_send_mask(struct irq_data *d, const struct cpumask *mask)
 	writel_relaxed(map << 16 | d->hwirq, gic_data_dist_base(&gic_data[0]) + GIC_DIST_SOFTINT);
 
 	gic_unlock_irqrestore(flags);
+
+	if (gic_post_ipi_hook)
+		gic_post_ipi_hook(mask);
 }
 
 static int gic_starting_cpu(unsigned int cpu)

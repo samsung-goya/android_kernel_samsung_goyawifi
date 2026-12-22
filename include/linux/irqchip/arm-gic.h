@@ -135,8 +135,13 @@
 
 #include <linux/irqdomain.h>
 
+struct cpumask;
 struct device_node;
 struct gic_chip_data;
+
+#ifdef CONFIG_SMP
+extern void (*gic_post_ipi_hook)(const struct cpumask *mask);
+#endif
 
 void gic_cascade_irq(unsigned int gic_nr, unsigned int irq);
 int gic_cpu_if_down(unsigned int gic_nr);
