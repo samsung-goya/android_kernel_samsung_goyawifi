@@ -242,6 +242,13 @@ static const struct btmrvl_sdio_device btmrvl_sdio_sd8777 = {
 	.support_pscan_win_report = false,
 	.sd_blksz_fw_dl	= 256,
 	.supports_fw_dump = false,
+	/*
+	 * On SD8777 combo firmware, enabling BT autonomous sleep (BT_PS_ENABLE)
+	 * alongside WLAN Host Sleep prevents Func 1 (mwifiex_sdio) from waking
+	 * the shared chip on resume ("Firmware wakeup failed"). Host Sleep
+	 * (BT_CMD_HOST_SLEEP_ENABLE) still works cleanly with auto-sleep off.
+	 */
+	.no_auto_sleep	= true,
 };
 
 static const struct btmrvl_sdio_device btmrvl_sdio_sd8787 = {
@@ -1543,6 +1550,7 @@ static int btmrvl_sdio_probe(struct sdio_func *func,
 		card->sd_blksz_fw_dl = data->sd_blksz_fw_dl;
 		card->support_pscan_win_report = data->support_pscan_win_report;
 		card->supports_fw_dump = data->supports_fw_dump;
+		card->no_auto_sleep = data->no_auto_sleep;
 	}
 
 	if (btmrvl_sdio_register_dev(card) < 0) {

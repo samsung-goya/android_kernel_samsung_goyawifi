@@ -346,7 +346,8 @@ static const struct sdhci_pltfm_data sdhci_pxav3_pdata = {
 		| SDHCI_QUIRK_32BIT_ADMA_SIZE
 		| SDHCI_QUIRK_CAP_CLOCK_BASE_BROKEN,
 	/* Preset values assume a 200 MHz base clock; DDR52 ends up at 26 MHz */
-	.quirks2 = SDHCI_QUIRK2_PRESET_VALUE_BROKEN,
+	.quirks2 = SDHCI_QUIRK2_PRESET_VALUE_BROKEN
+		 | SDHCI_QUIRK2_HOST_OFF_CARD_ON,
 	.ops = &pxav3_sdhci_ops,
 };
 

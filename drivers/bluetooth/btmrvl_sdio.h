@@ -84,6 +84,7 @@ struct btmrvl_sdio_card {
 	const struct btmrvl_sdio_card_reg *reg;
 	bool support_pscan_win_report;
 	bool supports_fw_dump;
+	bool no_auto_sleep;
 	u16 sd_blksz_fw_dl;
 	u8 rx_unit;
 	struct btmrvl_private *priv;
@@ -98,6 +99,7 @@ struct btmrvl_sdio_device {
 	const bool support_pscan_win_report;
 	u16 sd_blksz_fw_dl;
 	bool supports_fw_dump;
+	bool no_auto_sleep;
 };
 
 

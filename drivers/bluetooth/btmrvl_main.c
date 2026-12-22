@@ -543,6 +543,7 @@ static int btmrvl_check_device_tree(struct btmrvl_private *priv)
 static int btmrvl_setup(struct hci_dev *hdev)
 {
 	struct btmrvl_private *priv = hci_get_drvdata(hdev);
+	struct btmrvl_sdio_card *card = priv->btmrvl_dev.card;
 	int ret;
 
 	ret = btmrvl_send_module_cfg_cmd(priv, MODULE_BRINGUP_REQ);
@@ -557,7 +558,7 @@ static int btmrvl_setup(struct hci_dev *hdev)
 
 	btmrvl_pscan_window_reporting(priv, 0x01);
 
-	priv->btmrvl_dev.psmode = 1;
+	priv->btmrvl_dev.psmode = card->no_auto_sleep ? 0 : 1;
 	btmrvl_enable_ps(priv);
 
 	btmrvl_send_hscfg_cmd(priv);
