@@ -1343,6 +1343,7 @@ static int coda_start_encoding(struct coda_ctx *ctx)
 		goto out;
 	}
 	ctx->initialized = 1;
+	ctx->fw_loads = dev->fw_loads;
 
 	if (dst_fourcc != V4L2_PIX_FMT_JPEG) {
 		if (dev->devtype->product == CODA_960)
@@ -1734,7 +1735,8 @@ static void coda_seq_end_work(struct work_struct *work)
 		goto out;
 
 	coda_dbg(1, ctx, "%s: sent command 'SEQ_END' to coda\n", __func__);
-	if (coda_command_sync(ctx, CODA_COMMAND_SEQ_END)) {
+	if (!coda_sequence_lost(ctx) &&
+	    coda_command_sync(ctx, CODA_COMMAND_SEQ_END)) {
 		v4l2_err(&dev->v4l2_dev,
 			 "CODA_COMMAND_SEQ_END failed\n");
 	}
@@ -1975,6 +1977,7 @@ static int __coda_decoder_seq_init(struct coda_ctx *ctx)
 	}
 	ctx->sequence_offset = ~0U;
 	ctx->initialized = 1;
+	ctx->fw_loads = dev->fw_loads;
 	ctx->first_frame_sequence = 0;
 
 	/* Update kfifo out pointer from coda bitstream read pointer */

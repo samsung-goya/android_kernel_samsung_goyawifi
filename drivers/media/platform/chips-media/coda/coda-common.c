@@ -1681,6 +1681,19 @@ static void coda_pic_run_work(struct work_struct *work)
 	mutex_lock(&ctx->buffer_mutex);
 	mutex_lock(&dev->coda_mutex);
 
+	/*
+	 * Without its sequence, the firmware would write to whatever frame
+	 * buffer addresses it finds.
+	 */
+	if (coda_sequence_lost(ctx)) {
+		vb2_queue_error(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx));
+		vb2_queue_error(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
+		ctx->aborting = 1;
+		if (ctx->ops->seq_end_work)
+			queue_work(dev->workqueue, &ctx->seq_end_work);
+		goto out;
+	}
+
 	ret = ctx->ops->prepare_run(ctx);
 	if (ret < 0 && ctx->inst_type == CODA_INST_DECODER)
 		goto out;
@@ -3068,6 +3081,7 @@ static int coda_hw_init(struct coda_dev *dev)
 	data &= ~CODA_REG_RESET_ENABLE;
 	coda_write(dev, data, CODA_REG_BIT_CODE_RESET);
 	coda_write(dev, CODA_REG_RUN_ENABLE, CODA_REG_BIT_CODE_RUN);
+	dev->fw_loads++;
 
 	clk_disable_unprepare(dev->clk_ahb);
 	clk_disable_unprepare(dev->clk_per);
@@ -3560,9 +3574,38 @@ static int coda_runtime_resume(struct device *dev)
 }
 #endif
 
+#ifdef CONFIG_PM_SLEEP
+static int coda_suspend(struct device *dev)
+{
+	struct coda_dev *cdev = dev_get_drvdata(dev);
+	int ret;
+
+	if (cdev->m2m_dev)
+		v4l2_m2m_suspend(cdev->m2m_dev);
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret && cdev->m2m_dev)
+		v4l2_m2m_resume(cdev->m2m_dev);
+
+	return ret;
+}
+
+static int coda_resume(struct device *dev)
+{
+	struct coda_dev *cdev = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+	if (!ret && cdev->m2m_dev)
+		v4l2_m2m_resume(cdev->m2m_dev);
+
+	return ret;
+}
+#endif
+
 static const struct dev_pm_ops coda_pm_ops = {
 	SET_RUNTIME_PM_OPS(NULL, coda_runtime_resume, NULL)
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(coda_suspend, coda_resume)
 };
 
 static struct platform_driver coda_driver = {

@@ -102,6 +102,7 @@ struct coda_dev {
 	struct ida		ida;
 	struct dentry		*debugfs_root;
 	struct ratelimit_state	mb_err_rs;
+	unsigned int		fw_loads;
 };
 
 struct coda_codec {
@@ -232,6 +233,7 @@ struct coda_ctx {
 	const struct coda_context_ops	*ops;
 	int				aborting;
 	int				initialized;
+	unsigned int			fw_loads;
 	int				streamon_out;
 	int				streamon_cap;
 	u32				qsequence;
@@ -293,6 +295,12 @@ struct coda_ctx {
 	 */
 	struct mutex			wakeup_mutex;
 };
+
+/* The firmware was loaded again since this sequence was initialized */
+static inline bool coda_sequence_lost(struct coda_ctx *ctx)
+{
+	return ctx->initialized && ctx->fw_loads != ctx->dev->fw_loads;
+}
 
 extern int coda_debug;
 
