@@ -10,6 +10,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/smp.h>
+#include <linux/soc/mmp/pxa988-pm.h>
 
 #include <asm/proc-fns.h>
 #include <asm/smp_plat.h>
@@ -91,8 +92,14 @@ static int pxa988_boot_secondary(unsigned int cpu, struct task_struct *idle)
 	reinit_completion(&cpu_killed);
 #endif
 
-	writel_relaxed(__pa_symbol(secondary_startup),
-		       ciu_base + CIU_WARM_RESET_VECTOR);
+	if (pxa988_get_reset_entry_phys()) {
+		pxa988_set_reset_handler(cpu, __pa_symbol(secondary_startup));
+		writel_relaxed(pxa988_get_reset_entry_phys(),
+			       ciu_base + CIU_WARM_RESET_VECTOR);
+	} else {
+		writel_relaxed(__pa_symbol(secondary_startup),
+			       ciu_base + CIU_WARM_RESET_VECTOR);
+	}
 	dsb(sy);
 
 	/* Release secondary core from reset (PXA988 4-bit stride) */

@@ -13,6 +13,7 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/soc/mmp/pxa988-pm.h>
 #include <linux/spinlock.h>
 #include <linux/units.h>
 
@@ -399,6 +400,7 @@ static int pxa988_cpu_apply_opp(struct pxa988_cpu_clk *cpu,
 	if (!cpu->mpmu)
 		return -ENODEV;
 
+	pxa988_c2_disable();
 	spin_lock_irqsave(&pxa988_fc_lock, flags);
 
 	/* Raise SRAM RTC/WTC before increasing frequency. */
@@ -427,6 +429,7 @@ static int pxa988_cpu_apply_opp(struct pxa988_cpu_clk *cpu,
 		       __func__, ccsr);
 		pxa988_cpu_clr_aprd_status(cpu->base);
 		spin_unlock_irqrestore(&pxa988_fc_lock, flags);
+		pxa988_c2_enable();
 		return ret;
 	}
 
@@ -480,6 +483,7 @@ static int pxa988_cpu_apply_opp(struct pxa988_cpu_clk *cpu,
 		pxa988_cpu_set_sram_rtc(cpu, opp, parent_rate);
 
 	spin_unlock_irqrestore(&pxa988_fc_lock, flags);
+	pxa988_c2_enable();
 
 	return ret;
 }
@@ -683,6 +687,7 @@ static int pxa988_ddr_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
 		aclk_div = 3;
 	}
 
+	pxa988_c2_disable();
 	spin_lock_irqsave(&pxa988_fc_lock, flags);
 
 	val = readl_relaxed(ddr->base + APMU_CP_CCR);
@@ -704,6 +709,7 @@ static int pxa988_ddr_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
 		       __func__, ccsr);
 		pxa988_cpu_clr_aprd_status(ddr->base);
 		spin_unlock_irqrestore(&pxa988_fc_lock, flags);
+		pxa988_c2_enable();
 		return ret;
 	}
 
@@ -747,6 +753,7 @@ static int pxa988_ddr_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
 
 	pxa988_cpu_clr_aprd_status(ddr->base);
 	spin_unlock_irqrestore(&pxa988_fc_lock, flags);
+	pxa988_c2_enable();
 
 	return ret;
 }

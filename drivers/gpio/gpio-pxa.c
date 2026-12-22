@@ -23,6 +23,7 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/syscore_ops.h>
+#include <linux/soc/mmp/pxa988-pm.h>
 #include <linux/slab.h>
 
 /*
@@ -505,6 +506,8 @@ static int pxa_gpio_set_wake(struct irq_data *d, unsigned int on)
 {
 	struct pxa_gpio_chip *pchip = irq_data_get_irq_chip_data(d);
 	unsigned int gpio = irqd_to_hwirq(d);
+
+	pxa988_edge_wake_set_gpio(gpio, on);
 
 	if (pchip->set_wake)
 		return pchip->set_wake(gpio, on);
