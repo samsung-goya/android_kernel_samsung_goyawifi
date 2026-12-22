@@ -10,7 +10,7 @@
 / {
 	#address-cells = <1>;
 	#size-cells = <1>;
-	interrupt-parent = <&gic>;
+	interrupt-parent = <&wakeupgen>;
 
 	cpus {
 		#address-cells = <1>;
@@ -138,6 +138,7 @@
 		twd_timer: timer@d1dfe600 {
 			compatible = "arm,cortex-a9-twd-timer";
 			reg = <0xd1dfe600 0x20>;
+			interrupt-parent = <&gic>;
 			interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_EDGE_RISING)>;
 			clocks = <&apmu PXA988_CLK_TWD>;
 		};
@@ -267,6 +268,11 @@
 				};
 			};
 
+			edgewakeup: edge-wakeup@19800 {
+				compatible = "marvell,pxa988-edge-wakeup";
+				reg = <0x19800 0x20>;
+			};
+
 			pmx: pinmux@1e000 {
 				compatible = "pinconf-single";
 				reg = <0x1e000 0x330>;
@@ -329,6 +335,9 @@
 			wakeupgen: interrupt-controller@82000 {
 				compatible = "marvell,pxa988-wakeupgen";
 				reg = <0x82000 0x300>;
+				interrupt-controller;
+				#interrupt-cells = <3>;
+				interrupt-parent = <&gic>;
 				mrvl,intc-nr-irqs = <64>;
 			};
 

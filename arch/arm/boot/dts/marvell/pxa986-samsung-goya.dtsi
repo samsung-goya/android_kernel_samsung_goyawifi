@@ -96,8 +96,9 @@
 
 	gpio-keys {
 		compatible = "gpio-keys";
-		pinctrl-names = "default";
+		pinctrl-names = "default", "sleep";
 		pinctrl-0 = <&gpio_keys_pins>;
+		pinctrl-1 = <&gpio_keys_sleep_pins>;
 
 		key-volume-up {
 			label = "Volume Up";
@@ -202,8 +203,9 @@
 		charger: charger@34 {
 			compatible = "summit,smb328";
 			reg = <0x34>;
-			pinctrl-names = "default";
+			pinctrl-names = "default", "sleep";
 			pinctrl-0 = <&chg_pins>;
+			pinctrl-1 = <&chg_sleep_pins>;
 			interrupt-parent = <&gpio>;
 			interrupts = <8 IRQ_TYPE_EDGE_FALLING>;
 			charge-enable-gpios = <&gpio 98 GPIO_ACTIVE_LOW>;
@@ -233,8 +235,9 @@
 		muic: muic@14 {
 			compatible = "richtek,rt8973a-muic";
 			reg = <0x14>;
-			pinctrl-names = "default";
+			pinctrl-names = "default", "sleep";
 			pinctrl-0 = <&muic_irq_pins>;
+			pinctrl-1 = <&muic_irq_sleep_pins>;
 			interrupt-parent = <&gpio>;
 			interrupts = <93 IRQ_TYPE_EDGE_FALLING>;
 		};
@@ -429,6 +432,13 @@
 		MFP_PULL_UP;
 	};
 
+	gpio_keys_sleep_pins: gpio-keys-sleep-pins {
+		pinctrl-single,pins = <
+			GPIO13 AF0
+		>;
+		DS_MEDIUM; PULL_UP; EDGE_FALL; LPM_NONE;
+	};
+
 	i2c_sensors_pins: i2c-sensors-pins {
 		pinctrl-single,pins = <
 			GPIO35 AF0
@@ -460,6 +470,13 @@
 		MFP_PULL_UP;
 	};
 
+	chg_sleep_pins: chg-sleep-pins {
+		pinctrl-single,pins = <
+			GPIO8 AF0
+		>;
+		DS_MEDIUM; PULL_UP; EDGE_FALL; LPM_NONE;
+	};
+
 	i2c_muic_pins: i2c-muic-pins {
 		pinctrl-single,pins = <
 			GPIO49 AF0
@@ -473,6 +490,13 @@
 			GPIO93 AF0
 		>;
 		MFP_PULL_UP;
+	};
+
+	muic_irq_sleep_pins: muic-irq-sleep-pins {
+		pinctrl-single,pins = <
+			GPIO93 AF0
+		>;
+		DS_MEDIUM; PULL_UP; EDGE_FALL; LPM_NONE;
 	};
 
 	bt532_irq_pins: bt532-irq-pins {
@@ -593,6 +617,13 @@
 		MFP_PULL_UP;
 	};
 
+	sdh1_sleep_pins: sdh1-sleep-pins {
+		pinctrl-single,pins = <
+			GPIO39 AF1
+		>;
+		DS_MEDIUM; PULL_UP; EDGE_FALL; LPM_NONE;
+	};
+
 	sdh1_cmd_pins: sdh1-cmd-pins {
 		pinctrl-single,pins = <
 			GPIO41 AF1
@@ -611,7 +642,7 @@
 		pinctrl-single,pins = <
 			GPIO51 AF0
 		>;
-		MFP_PULL_FLOAT;
+		DS_MEDIUM; PULL_FLOAT; EDGE_NONE; LPM_DRIVE_HIGH;
 	};
 
 	ssp1_pins: ssp1-pins {
@@ -768,6 +799,10 @@
 				regulator-max-microvolt = <1800000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-suspend-microvolt = <800000>;
+					regulator-on-in-suspend;
+				};
 			};
 
 			buck2: buck2 {
@@ -776,6 +811,9 @@
 				regulator-max-microvolt = <1800000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			buck3: buck3 {
@@ -871,6 +909,9 @@
 				regulator-max-microvolt = <3300000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			ldo11: ldo11 {
@@ -1000,8 +1041,9 @@
 };
 
 &sdh1 {
-	pinctrl-names = "default";
+	pinctrl-names = "default", "sleep";
 	pinctrl-0 = <&sdh1_pins &sdh1_cmd_pins &sdh1_clk_pins>;
+	pinctrl-1 = <&sdh1_sleep_pins>;
 	assigned-clocks = <&apmu PXA988_CLK_SDH1>;
 	assigned-clock-rates = <104000000>;
 	mmc-pwrseq = <&wifi_pwrseq>;
