@@ -150,6 +150,12 @@ enum {
 #define PM800_BUCK_SLP1			(0x5A)
 #define PM800_BUCK1_SLP1_SHIFT		0
 #define PM800_BUCK1_SLP1_MASK		(0x3 << PM800_BUCK1_SLP1_SHIFT)
+#define PM822_BUCK1_SLP			(0x30)
+#define PM822_BUCK_SLP2			(0x5B)
+#define PM822_LDO_SLP1			(0x5C)
+#define PM822_LDO_SLP2			(0x5D)
+#define PM822_LDO_SLP3			(0x5E)
+#define PM822_LDO_SLP4			(0x5F)
 
 /* page 2 GPADC: slave adder 0x02 */
 #define PM800_GPADC_MEAS_EN1		(0x01)

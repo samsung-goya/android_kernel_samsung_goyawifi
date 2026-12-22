@@ -472,6 +472,19 @@ static int pm822_hw_init(struct pm80x_chip *chip)
 		return ret;
 	usleep_range(2000, 4000);
 
+	/* Enable internal digital sleep (0.9 V), LDO/BUCK LPM clock gating & ref sleep. */
+	ret = regmap_write(chip->regmap, PM800_LOW_POWER1, 0x00);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_write(chip->regmap, PM800_LOW_POWER_CONFIG3, 0x80);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_write(chip->regmap, PM800_LOW_POWER_CONFIG4, 0x80);
+	if (ret < 0)
+		return ret;
+
 	ret = regmap_set_bits(chip->regmap, PM800_RTC_CONTROL, BIT(7));
 	if (ret < 0)
 		return ret;

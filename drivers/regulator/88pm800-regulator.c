@@ -76,6 +76,10 @@
 struct pm800_regulator_info {
 	struct regulator_desc desc;
 	int max_ua;
+	u8 slp_reg;
+	u8 slp_shift;
+	u8 slp_en_val;
+	u8 slp_vsel_reg;
 };
 
 /*
@@ -201,6 +205,45 @@ static int pm800_get_current_limit(struct regulator_dev *rdev)
 	return info->max_ua;
 }
 
+static int pm800_set_suspend_voltage(struct regulator_dev *rdev, int uV)
+{
+	struct pm800_regulator_info *info = rdev_get_drvdata(rdev);
+	int sel;
+
+	if (!info->slp_vsel_reg)
+		return 0;
+
+	sel = regulator_map_voltage_linear_range(rdev, uV, uV);
+	if (sel < 0)
+		return sel;
+
+	return regmap_update_bits(rdev->regmap, info->slp_vsel_reg,
+				  rdev->desc->vsel_mask, sel);
+}
+
+static int pm800_set_suspend_enable(struct regulator_dev *rdev)
+{
+	struct pm800_regulator_info *info = rdev_get_drvdata(rdev);
+
+	if (!info->slp_reg)
+		return 0;
+
+	return regmap_update_bits(rdev->regmap, info->slp_reg,
+				  0x3 << info->slp_shift,
+				  (info->slp_en_val ? info->slp_en_val : 0x2) << info->slp_shift);
+}
+
+static int pm800_set_suspend_disable(struct regulator_dev *rdev)
+{
+	struct pm800_regulator_info *info = rdev_get_drvdata(rdev);
+
+	if (!info->slp_reg)
+		return 0;
+
+	return regmap_update_bits(rdev->regmap, info->slp_reg,
+				  0x3 << info->slp_shift, 0);
+}
+
 static const struct regulator_ops pm800_volt_range_ops = {
 	.list_voltage		= regulator_list_voltage_linear_range,
 	.map_voltage		= regulator_map_voltage_linear_range,
@@ -210,6 +253,9 @@ static const struct regulator_ops pm800_volt_range_ops = {
 	.disable		= regulator_disable_regmap,
 	.is_enabled		= regulator_is_enabled_regmap,
 	.get_current_limit	= pm800_get_current_limit,
+	.set_suspend_voltage	= pm800_set_suspend_voltage,
+	.set_suspend_enable	= pm800_set_suspend_enable,
+	.set_suspend_disable	= pm800_set_suspend_disable,
 };
 
 static const struct regulator_ops pm800_volt_table_ops = {
@@ -221,6 +267,8 @@ static const struct regulator_ops pm800_volt_table_ops = {
 	.disable		= regulator_disable_regmap,
 	.is_enabled		= regulator_is_enabled_regmap,
 	.get_current_limit	= pm800_get_current_limit,
+	.set_suspend_enable	= pm800_set_suspend_enable,
+	.set_suspend_disable	= pm800_set_suspend_disable,
 };
 
 static const struct regulator_ops pm822_switch_ops = {
@@ -307,6 +355,31 @@ static int pm800_regulator_probe(struct platform_device *pdev)
 	if (chip->type == CHIP_PM822) {
 		info = pm822_regulator_info;
 		num_regulators = ARRAY_SIZE(pm822_regulator_info);
+		for (i = 0; i < num_regulators; i++) {
+			int id = info[i].desc.id;
+
+			if (id == PM800_ID_BUCK1)
+				info[i].slp_vsel_reg = PM822_BUCK1_SLP;
+
+			if (id >= PM800_ID_BUCK1 && id <= PM800_ID_BUCK4) {
+				info[i].slp_reg = PM800_BUCK_SLP1;
+				info[i].slp_shift = (id - PM800_ID_BUCK1) * 2;
+				/* Keep 1.8 V I/O rail fully active across sleep for SDIO/WLAN. */
+				if (id == PM800_ID_BUCK2)
+					info[i].slp_en_val = 0x3;
+			} else if (id == PM800_ID_BUCK5) {
+				info[i].slp_reg = PM822_BUCK_SLP2;
+				info[i].slp_shift = 0;
+			} else if (id >= PM800_ID_LDO1 && id <= PM800_ID_LDO14) {
+				int idx = id - PM800_ID_LDO1;
+
+				info[i].slp_reg = PM822_LDO_SLP1 + (idx / 4);
+				info[i].slp_shift = (idx % 4) * 2;
+				/* Keep wireless supply fully active across sleep. */
+				if (id == PM800_ID_LDO10)
+					info[i].slp_en_val = 0x3;
+			}
+		}
 	} else {
 		info = pm800_regulator_info;
 		num_regulators = PM800_ID_RG_MAX;
