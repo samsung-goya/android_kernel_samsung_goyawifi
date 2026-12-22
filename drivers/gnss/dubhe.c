@@ -47,8 +47,13 @@
 #define DUBHE_TRAILER_LEN	3
 #define DUBHE_HDR_LEN		8
 
-/* Up to 30 satellites, with two 72 byte records each, after 48 bytes */
-#define DUBHE_MAX_RX		(48 + 30 * 2 * 72 + DUBHE_TRAILER_LEN)
+#define DUBHE_MEAS_HDR_LEN	48
+#define DUBHE_MEAS_REC_LEN	72
+
+/* Up to 30 satellites, with two records each */
+#define DUBHE_MAX_RX		(DUBHE_MEAS_HDR_LEN + \
+				 30 * 2 * DUBHE_MEAS_REC_LEN + \
+				 DUBHE_TRAILER_LEN)
 
 /* Messages to the receiver */
 #define DUBHE_MSG_CONFIG	0x00
@@ -70,6 +75,13 @@
 
 /* How long orbits and the time of the week are good for, in seconds */
 #define DUBHE_NAV_MAX_AGE	(4 * 3600)
+
+/*
+ * The receiver looks for GLONASS satellites, and quickly for strong GPS ones,
+ * only in the first seconds after its start.
+ */
+#define DUBHE_QUICK_SEARCH_MS	15000
+#define DUBHE_STRONG_SIGNAL	300	/* 0.1 dB-Hz */
 
 #define DUBHE_START_TRIES	3
 #define DUBHE_TIMEOUT		msecs_to_jiffies(2000)
@@ -100,6 +112,7 @@ struct dubhe {
 	bool escape;
 	unsigned int rx_len;
 	u32 last_msec;
+	bool sky_seen;			/* had a signal since the last start */
 	u8 rx[DUBHE_MAX_RX];
 
 	time64_t nav_time;		/* time since boot of the last update */
@@ -216,6 +229,36 @@ static int dubhe_send_aiding(struct dubhe *dubhe)
 	return dubhe_send(dubhe, DUBHE_MSG_CLOCK, clock, sizeof(clock));
 }
 
+/*
+ * If the receiver was started without a view of the sky, its quick search was
+ * in vain. Start it again as soon as there is a strong signal.
+ */
+static void dubhe_check_sky(struct dubhe *dubhe, const u8 *msg,
+			    unsigned int len, u32 msec)
+{
+	unsigned int pos;
+
+	if (dubhe->sky_seen)
+		return;
+
+	for (pos = DUBHE_MEAS_HDR_LEN; pos + DUBHE_MEAS_REC_LEN <= len;
+	     pos += DUBHE_MEAS_REC_LEN) {
+		/* Number of data bits and signal strength */
+		if (!msg[pos + 6])
+			continue;
+		if (msec < DUBHE_QUICK_SEARCH_MS) {
+			dubhe->sky_seen = true;
+			return;
+		}
+		if (get_unaligned_le16(msg + pos + 12) >= DUBHE_STRONG_SIGNAL) {
+			dubhe->sky_seen = true;
+			dev_dbg(&dubhe->serdev->dev, "sky in view, restarting\n");
+			schedule_work(&dubhe->start_work);
+			return;
+		}
+	}
+}
+
 static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
 			      unsigned int len)
 {
@@ -231,7 +274,13 @@ static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
 	/* Reports are repeated several times a second */
 	if (msec - dubhe->last_msec < 900)
 		return;
+
+	/* The receiver was started again */
+	if (msec < dubhe->last_msec)
+		dubhe_nav_restart(&dubhe->nav);
 	dubhe->last_msec = msec;
+
+	dubhe_check_sky(dubhe, msg, len, msec);
 
 	nmea_len = dubhe_nav_update(&dubhe->nav, msg, len,
 				    ktime_to_ms(ktime_get_boottime()));
@@ -272,7 +321,7 @@ static void dubhe_handle_msg(struct dubhe *dubhe)
 			dubhe_send_aiding(dubhe);
 		break;
 	case DUBHE_MSG_MEAS:
-		if (len >= 48)
+		if (len >= DUBHE_MEAS_HDR_LEN)
 			dubhe_handle_meas(dubhe, msg, len);
 		break;
 	}
@@ -522,6 +571,8 @@ static int dubhe_power_on(struct dubhe *dubhe)
 
 	WRITE_ONCE(dubhe->stopping, false);
 	dubhe->last_msec = 0;
+	dubhe->sky_seen = false;
+	enable_work(&dubhe->start_work);
 
 	/* Loading the firmware takes over ten seconds */
 	schedule_work(&dubhe->start_work);
@@ -535,7 +586,7 @@ static void dubhe_power_off(struct dubhe *dubhe)
 	complete(&dubhe->req_done);
 	complete(&dubhe->ready);
 	complete(&dubhe->running);
-	cancel_work_sync(&dubhe->start_work);
+	disable_work_sync(&dubhe->start_work);
 
 	serdev_device_close(dubhe->serdev);
 	gpiod_set_value_cansleep(dubhe->reset, 1);
@@ -589,6 +640,7 @@ static int dubhe_probe(struct serdev_device *serdev)
 	dubhe->serdev = serdev;
 	dubhe_nav_init(&dubhe->nav);
 	INIT_WORK(&dubhe->start_work, dubhe_start_work);
+	disable_work(&dubhe->start_work);	/* until powered on */
 	init_completion(&dubhe->req_done);
 	init_completion(&dubhe->ready);
 	init_completion(&dubhe->running);
