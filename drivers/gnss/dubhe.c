@@ -4,7 +4,8 @@
  *
  * The receiver has no program storage: its boot ROM asks for the firmware over
  * the UART after every power-on. Once running, it speaks a framed binary
- * protocol. User space only sees NMEA sentences.
+ * protocol that carries raw measurements. The position is worked out from those
+ * here, so user space only sees NMEA sentences.
  */
 
 #include <linux/cleanup.h>
@@ -12,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/firmware.h>
+#include <linux/fpu.h>
 #include <linux/gnss.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
@@ -20,8 +22,11 @@
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
 #include <linux/slab.h>
+#include <linux/timekeeping.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
+
+#include "dubhe.h"
 
 #define DUBHE_FIRMWARE		"mrvl/gps-dubhe.bin"
 #define DUBHE_FW_MAGIC		"METAIMAGE"
@@ -63,6 +68,9 @@
 #define DUBHE_STATUS_IDLE	1
 #define DUBHE_STATUS_RUNNING	2
 
+/* How long orbits and the time of the week are good for, in seconds */
+#define DUBHE_NAV_MAX_AGE	(4 * 3600)
+
 #define DUBHE_START_TRIES	3
 #define DUBHE_TIMEOUT		msecs_to_jiffies(2000)
 
@@ -93,6 +101,9 @@ struct dubhe {
 	unsigned int rx_len;
 	u32 last_msec;
 	u8 rx[DUBHE_MAX_RX];
+
+	time64_t nav_time;		/* time since boot of the last update */
+	struct dubhe_nav nav;
 };
 
 /*
@@ -131,11 +142,6 @@ static const struct {
 	{ 0x208, 0x0000000a }, { 0x234, 0x00000003 }, { 0x23c, 0x06000102 },
 	{ 0x240, 0x0000ff00 },
 };
-
-static const char dubhe_nmea_no_fix[] =
-	"$GPGGA,,,,,,0,00,,,M,,M,,*66\r\n"
-	"$GPGSA,A,1,,,,,,,,,,,,,,,*1E\r\n"
-	"$GPRMC,,V,,,,,,,,,,N*53\r\n";
 
 static unsigned int dubhe_put_byte(u8 *buf, unsigned int n, u8 c)
 {
@@ -210,10 +216,12 @@ static int dubhe_send_aiding(struct dubhe *dubhe)
 	return dubhe_send(dubhe, DUBHE_MSG_CLOCK, clock, sizeof(clock));
 }
 
-static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg)
+static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
+			      unsigned int len)
 {
 	u8 ack[DUBHE_MSG_MEAS_ACK_LEN] = {};
 	u32 msec = get_unaligned_le32(msg + 8);
+	int nmea_len;
 
 	put_unaligned_le32(msec, ack + 8);
 	dubhe_send(dubhe, DUBHE_MSG_MEAS_ACK, ack, sizeof(ack));
@@ -225,8 +233,9 @@ static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg)
 		return;
 	dubhe->last_msec = msec;
 
-	gnss_insert_raw(dubhe->gdev, dubhe_nmea_no_fix,
-			sizeof(dubhe_nmea_no_fix) - 1);
+	nmea_len = dubhe_nav_update(&dubhe->nav, msg, len);
+	dubhe->nav_time = ktime_get_boottime_seconds();
+	gnss_insert_raw(dubhe->gdev, dubhe->nav.nmea, nmea_len);
 }
 
 static void dubhe_handle_msg(struct dubhe *dubhe)
@@ -263,7 +272,7 @@ static void dubhe_handle_msg(struct dubhe *dubhe)
 		break;
 	case DUBHE_MSG_MEAS:
 		if (len >= 48)
-			dubhe_handle_meas(dubhe, msg);
+			dubhe_handle_meas(dubhe, msg, len);
 		break;
 	}
 }
@@ -498,6 +507,11 @@ static int dubhe_power_on(struct dubhe *dubhe)
 		return ret;
 	msleep(20);
 
+	if (ktime_get_boottime_seconds() - dubhe->nav_time > DUBHE_NAV_MAX_AGE)
+		dubhe_nav_init(&dubhe->nav);
+	else
+		dubhe_nav_restart(&dubhe->nav);
+
 	ret = serdev_device_open(dubhe->serdev);
 	if (ret) {
 		regulator_disable(dubhe->vcc);
@@ -564,11 +578,15 @@ static int dubhe_probe(struct serdev_device *serdev)
 	struct dubhe *dubhe;
 	int ret;
 
+	if (!kernel_fpu_available())
+		return dev_err_probe(dev, -ENODEV, "no floating point unit\n");
+
 	dubhe = devm_kzalloc(dev, sizeof(*dubhe), GFP_KERNEL);
 	if (!dubhe)
 		return -ENOMEM;
 
 	dubhe->serdev = serdev;
+	dubhe_nav_init(&dubhe->nav);
 	INIT_WORK(&dubhe->start_work, dubhe_start_work);
 	init_completion(&dubhe->req_done);
 	init_completion(&dubhe->ready);

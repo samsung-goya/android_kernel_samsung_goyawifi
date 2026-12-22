@@ -19,11 +19,13 @@ config GNSS_SERIAL
 config GNSS_DUBHE_SERIAL
 	tristate "Marvell Dubhe GNSS receiver support"
 	depends on SERIAL_DEV_BUS
+	depends on ARM && KERNEL_MODE_NEON
 	select FW_LOADER
 	help
 	  Say Y here if you have a Marvell Dubhe GNSS receiver, as found on the
-	  Samsung Galaxy Tab 3 Lite. The receiver needs a firmware file and is
-	  presented to user space as an NMEA device.
+	  Samsung Galaxy Tab 3 Lite. The receiver needs a firmware file and only
+	  provides raw measurements. The driver computes the position from them,
+	  which takes floating point, and presents an NMEA device to user space.
 
 	  To compile this driver as a module, choose M here: the module will
 	  be called gnss-dubhe.
