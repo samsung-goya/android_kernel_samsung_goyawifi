@@ -933,8 +933,6 @@
 				regulator-name = "v_gps_1v8";
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
-				regulator-boot-on;
-				regulator-always-on;
 			};
 
 			ldo14: ldo14 {
@@ -1012,6 +1010,13 @@
 	assigned-clocks = <&apbc PXA988_CLK_UART1>;
 	assigned-clock-rates = <14745600>;
 	status = "okay";
+
+	gnss {
+		compatible = "marvell,dubhe-gnss";
+		vcc-supply = <&ldo13>;
+		reset-gpios = <&gpio 5 GPIO_ACTIVE_LOW>;
+		wakeup-gpios = <&gpio 52 GPIO_ACTIVE_HIGH>;
+	};
 };
 
 &sdh0 {
