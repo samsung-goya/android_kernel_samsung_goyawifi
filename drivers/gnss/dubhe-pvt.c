@@ -21,6 +21,18 @@
 #define WGS84_E2	6.69437999014e-3
 #define L1_WAVELENGTH	(LIGHT_SPEED / 1575.42e6)
 
+/* GLONASS uses slightly different constants, and a frequency per satellite */
+#define GLO_EARTH_GM	3.986004418e14
+#define GLO_EARTH_RATE	7.292115e-5
+#define GLO_EARTH_A	6378136.0
+#define GLO_J2		1.08262575e-3
+#define GLO_FREQ(k)	(1602e6 + (k) * 562.5e3)
+#define GLO_IONO_SCALE	0.966
+#define GLO_STEP	60.0	/* seconds */
+/* Delay of GLONASS in this receiver, as measured, and how sure that is */
+#define GLO_DELAY	144.0	/* metres */
+#define GLO_DELAY_DEV	20.0
+
 #define P2(n)		(1.0 / (1ULL << (n)))
 #define P2_19		P2(19)
 #define P2_29		P2(29)
@@ -30,10 +42,23 @@
 #define P2_55		P2(55)
 
 #define MAX_ITER	10
-#define SMOOTH_COUNT	60
 #define MIN_ELEVATION	5	/* degrees */
 #define MAX_RESIDUAL	60.0	/* metres */
-#define MAX_JUMP	150.0	/* metres */
+
+/* Tracking filter tuning, in metres and seconds */
+#define MAX_GAP		10.0
+#define CLOCK_JUMP	300.0
+#define ACCEL_VAR	4.0
+#define CLOCK_VAR	100.0
+#define DRIFT_VAR	10.0
+#define DELAY_VAR	1e-4
+#define RATE_DEV	0.1
+#define RANGE_DEV	30.0
+#define OUTLIER_DEV	3.0
+#define MAX_POS_DEV	100.0
+#define MAX_MISFITS	10
+
+enum { X_POS, X_VEL = 3, X_CLOCK = 6, X_DRIFT, X_DELAY };
 
 static double m_abs(double x)
 {
@@ -221,6 +246,73 @@ static void sat_pos(const struct dubhe_eph *e, double t, double *pos,
 	pos[2] = y * si;
 }
 
+/* Equations of motion in the rotating frame: @y is position and velocity */
+static void glo_motion(const double *y, const double *acc, double *dy)
+{
+	double r2 = m_dot(y, y), r = m_sqrt(r2);
+	double k = -GLO_EARTH_GM / (r2 * r);
+	double j = 1.5 * GLO_J2 * -k * GLO_EARTH_A * GLO_EARTH_A / r2;
+	double q = 5 * y[2] * y[2] / r2;
+	double w = GLO_EARTH_RATE;
+
+	dy[0] = y[3];
+	dy[1] = y[4];
+	dy[2] = y[5];
+	dy[3] = (k - j * (1 - q) + w * w) * y[0] + 2 * w * y[4] + acc[0];
+	dy[4] = (k - j * (1 - q) + w * w) * y[1] - 2 * w * y[3] + acc[1];
+	dy[5] = (k - j * (3 - q)) * y[2] + acc[2];
+}
+
+/* Integrate the orbit to @t, in seconds of the Moscow day */
+static void glo_sat_pos(const struct dubhe_glo_eph *e, double t, double *pos,
+			double *vel, double *clk, double *clk_rate)
+{
+	double y[6], z[6], sum[6], dy[6], acc[3], left, h;
+	static const double at[4] = { 0, 0.5, 0.5, 1 };
+	static const double weight[4] = { 1, 2, 2, 1 };
+	int i, k;
+
+	left = t - e->tb;
+	if (left > 43200)
+		left -= 86400;
+	else if (left < -43200)
+		left += 86400;
+
+	*clk_rate = e->gamma * P2(40);
+	*clk = -e->tau * P2(30) + *clk_rate * left;
+	left -= *clk;
+
+	for (i = 0; i < 3; i++) {
+		y[i] = e->pos[i] * (1000 * P2(11));
+		y[3 + i] = e->vel[i] * (1000 * P2(20));
+		acc[i] = e->acc[i] * (1000 * P2(30));
+	}
+
+	while (left != 0) {
+		h = left > GLO_STEP ? GLO_STEP :
+		    left < -GLO_STEP ? -GLO_STEP : left;
+		left -= h;
+		for (i = 0; i < 6; i++) {
+			sum[i] = 0;
+			dy[i] = 0;
+		}
+		for (k = 0; k < 4; k++) {
+			for (i = 0; i < 6; i++)
+				z[i] = y[i] + h * at[k] * dy[i];
+			glo_motion(z, acc, dy);
+			for (i = 0; i < 6; i++)
+				sum[i] += weight[k] * dy[i];
+		}
+		for (i = 0; i < 6; i++)
+			y[i] += h / 6 * sum[i];
+	}
+
+	for (i = 0; i < 3; i++) {
+		pos[i] = y[i];
+		vel[i] = y[3 + i];
+	}
+}
+
 static void ecef_to_geodetic(const double *pos, double *lat, double *lon,
 			     double *height)
 {
@@ -366,59 +458,63 @@ static bool least_squares(struct dubhe_pvt *pvt, unsigned int num, bool weighted
 	return true;
 }
 
-static double median(double *v, unsigned int num)
-{
-	unsigned int i, j;
-	double t;
-
-	for (i = 1; i < num; i++) {
-		t = v[i];
-		for (j = i; j > 0 && v[j - 1] > t; j--)
-			v[j] = v[j - 1];
-		v[j] = t;
-	}
-
-	return num ? v[num / 2] : 0;
-}
-
 /*
- * Combine the noisy code ranges with the steadier Doppler. Any difference that
- * the receiver clock makes between the two is the same for all satellites, so
- * the median takes care of it.
+ * Work out the distance, direction and signal delays of all satellites, as seen
+ * from @x. The delays are left out if that is not yet close to the ground.
  */
-static void smooth_ranges(struct dubhe_pvt *pvt, const struct dubhe_obs *obs,
-			  unsigned int num)
+static void look(struct dubhe_pvt *pvt, struct dubhe_obs *obs, unsigned int num,
+		 const struct dubhe_iono *iono, double t0, const double *x)
 {
-	double diff[DUBHE_MAX_OBS], common, dt, e;
-	struct dubhe_smooth *sm;
-	unsigned int i, n = 0;
+	double lat, lon, h, q[3], los[3], g, th, s, c, r2 = m_dot(x, x);
+	double slat, clat, slon, clon, up, east, north, el, az, delay;
+	bool local = r2 > 4e13 && r2 < 5e13;
+	unsigned int i;
+	int k;
 
-	for (i = 0; i < num; i++) {
-		sm = &pvt->smooth[obs[i].sv - 1];
-		dt = (obs[i].msec - sm->msec) * 1e-3;
-		if (!sm->count || dt > 5) {
-			sm->count = 0;
-			continue;
-		}
-		sm->range += dt * 0.5 * (pvt->s[i].rate + sm->rate);
-		diff[n++] = pvt->s[i].pr - sm->range;
+	if (local) {
+		ecef_to_geodetic(x, &lat, &lon, &h);
+		m_sincos(lat, &slat, &clat);
+		m_sincos(lon, &slon, &clon);
 	}
-	common = median(diff, n);
 
 	for (i = 0; i < num; i++) {
-		sm = &pvt->smooth[obs[i].sv - 1];
-		e = pvt->s[i].pr - sm->range - common;
-		if (sm->count && m_abs(e) < MAX_JUMP) {
-			if (sm->count < SMOOTH_COUNT)
-				sm->count++;
-			sm->range += common + e / sm->count;
-		} else {
-			sm->count = 1;
-			sm->range = pvt->s[i].pr;
-		}
-		sm->msec = obs[i].msec;
-		sm->rate = pvt->s[i].rate;
-		pvt->s[i].pr = sm->range;
+		const double *p = pvt->s[i].pos;
+
+		/* The Earth turns while the signal is on its way */
+		for (k = 0; k < 3; k++)
+			los[k] = p[k] - x[k];
+		th = EARTH_RATE * m_sqrt(m_dot(los, los)) / LIGHT_SPEED;
+		m_sincos(th, &s, &c);
+		q[0] = p[0] * c + p[1] * s;
+		q[1] = p[1] * c - p[0] * s;
+		q[2] = p[2];
+		for (k = 0; k < 3; k++)
+			los[k] = q[k] - x[k];
+		g = m_sqrt(m_dot(los, los));
+		for (k = 0; k < 3; k++)
+			pvt->s[i].row[k] = -los[k] / g;
+		pvt->s[i].row[3] = 1;
+		pvt->s[i].range = g;
+		if (!local)
+			continue;
+
+		east = (-slon * los[0] + clon * los[1]) / g;
+		north = (-slat * clon * los[0] - slat * slon * los[1] +
+			 clat * los[2]) / g;
+		up = (clat * clon * los[0] + clat * slon * los[1] +
+		      slat * los[2]) / g;
+		el = m_atan2(up, m_sqrt(1 - up * up));
+		az = m_atan2(east, north);
+		if (az < 0)
+			az += 2 * PI;
+		obs[i].elevation = m_round(el * 180 / PI);
+		obs[i].azimuth = m_round(az * 180 / PI) % 360;
+		pvt->s[i].up = up;
+
+		delay = iono_delay(iono, lat, lon, el, az, t0);
+		if (obs[i].glo)
+			delay *= GLO_IONO_SCALE;
+		pvt->s[i].range += delay + tropo_delay(up);
 	}
 }
 
@@ -430,62 +526,21 @@ static bool solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 		  unsigned int num, const struct dubhe_iono *iono, double t0,
 		  double *x)
 {
-	double lat = 0, lon = 0, h, d[4], q[3], los[3], g, th, s, c;
-	double slat = 0, clat = 1, slon = 0, clon = 1, up, east, north, el, az;
+	double d[4];
 	unsigned int i;
 	int iter, k;
 
 	for (iter = 0; iter < MAX_ITER; iter++) {
-		bool local = iter > 0 && m_dot(x, x) > 4e13 && m_dot(x, x) < 5e13;
-
-		if (local) {
-			ecef_to_geodetic(x, &lat, &lon, &h);
-			m_sincos(lat, &slat, &clat);
-			m_sincos(lon, &slon, &clon);
-		}
-
-		for (i = 0; i < num; i++) {
-			const double *p = pvt->s[i].pos;
-
-			/* The Earth turns while the signal is on its way */
-			for (k = 0; k < 3; k++)
-				los[k] = p[k] - x[k];
-			th = EARTH_RATE * m_sqrt(m_dot(los, los)) / LIGHT_SPEED;
-			m_sincos(th, &s, &c);
-			q[0] = p[0] * c + p[1] * s;
-			q[1] = p[1] * c - p[0] * s;
-			q[2] = p[2];
-			for (k = 0; k < 3; k++)
-				los[k] = q[k] - x[k];
-			g = m_sqrt(m_dot(los, los));
-			for (k = 0; k < 3; k++)
-				pvt->s[i].row[k] = -los[k] / g;
-			pvt->s[i].row[3] = 1;
-			pvt->s[i].res = pvt->s[i].pr - (g + x[3]);
-
-			if (!local)
-				continue;
-
-			east = (-slon * los[0] + clon * los[1]) / g;
-			north = (-slat * clon * los[0] - slat * slon * los[1] +
-				 clat * los[2]) / g;
-			up = (clat * clon * los[0] + clat * slon * los[1] +
-			      slat * los[2]) / g;
-			el = m_atan2(up, m_sqrt(1 - up * up));
-			az = m_atan2(east, north);
-			if (az < 0)
-				az += 2 * PI;
-			obs[i].elevation = m_round(el * 180 / PI);
-			obs[i].azimuth = m_round(az * 180 / PI) % 360;
-			pvt->s[i].res -= tropo_delay(up) +
-				iono_delay(iono, lat, lon, el, az, t0);
-		}
+		look(pvt, obs, num, iono, t0, x);
+		for (i = 0; i < num; i++)
+			pvt->s[i].res = pvt->s[i].pr - pvt->s[i].range - x[3] -
+					(obs[i].glo ? GLO_DELAY : 0);
 
 		if (!least_squares(pvt, num, true, d))
 			return false;
 		for (k = 0; k < 4; k++)
 			x[k] += d[k];
-		if (local && m_dot(d, d) < 1e-4)
+		if (iter > 1 && m_dot(d, d) < 1e-4)
 			return true;
 	}
 
@@ -499,84 +554,20 @@ static u16 dop(double x)
 	return x > 9999 ? 9999 : m_round(x);
 }
 
-/* The signal power relative to 20 dB-Hz: ranges from strong signals are better */
-static double signal_weight(u8 cn0)
+/* Find a position without knowing anything, and start tracking from it */
+static bool acquire(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
+		    unsigned int num, const struct dubhe_iono *iono, double t0)
 {
-	double w = 1;
+	double x[4] = {}, d[4], worst, a, lat, lon, h;
+	unsigned int i, used = num, drop;
+	int k, j;
 
-	if (cn0 > 45)
-		cn0 = 45;
-	for (; cn0 >= 23; cn0 -= 3)
-		w *= 2;
-
-	return w;
-}
-
-void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
-		     unsigned int num, const struct dubhe_iono *iono,
-		     struct dubhe_fix *fix)
-{
-	double x[4], d[4], t, t0, lat, lon, h, worst, later[3], clk, vn, ve, a;
-	double s, c, sl, cl, ql[4][4], enu[3];
-	unsigned int i, used, drop;
-	s32 ref = 0;
-	int j, k, m;
-	double base = 0;
-	bool first = true;
-
-	fix->valid = false;
-	fix->num_used = 0;
-
-	for (i = 0; i < num; i++) {
-		if (first || obs[i].tx_ms - ref > 0)
-			ref = obs[i].tx_ms;
-		first = false;
-	}
-	t0 = ref * 1e-3;
-	if (num)
-		base = ((s32)(obs[0].msec % DUBHE_MS_PER_WEEK) - ref) * 1e-3;
-
-	for (i = 0, used = 0; i < num; i++) {
-		double code = (obs[i].chips + obs[i].frac * P2(30)) / 1.023e6;
-		double rate = -L1_WAVELENGTH * 1000 * P2(21) *
-			      obs[i].doppler;
-		double tau = (ref - obs[i].tx_ms) * 1e-3 - code;
-
-		t = obs[i].tx_ms * 1e-3 + code;
-		sat_pos(obs[i].eph, t, pvt->s[i].pos, &pvt->s[i].clk);
-		sat_pos(obs[i].eph, t + 0.5, later, &clk);
-		for (k = 0; k < 3; k++)
-			pvt->s[i].vel[k] = (later[k] - pvt->s[i].pos[k]) * 2;
-		pvt->s[i].clk_rate = (clk - pvt->s[i].clk) * 2;
-		pvt->s[i].rate = rate;
-
-		/*
-		 * Smoothing needs ranges that are measured against a steady
-		 * clock, so use the receiver's own here instead of ref
-		 */
-		pvt->s[i].pr = (tau + base) * LIGHT_SPEED;
-
-		pvt->s[i].weight = signal_weight(obs[i].cn0);
-		pvt->s[i].ok = true;
-		obs[i].used = false;
-		used++;
-	}
-
-	smooth_ranges(pvt, obs, num);
 	for (i = 0; i < num; i++)
-		pvt->s[i].pr += (pvt->s[i].clk - base) * LIGHT_SPEED;
-
-	if (used < 4)
-		return;
+		pvt->s[i].ok = true;
 
 	for (;;) {
-		for (k = 0; k < 3; k++)
-			x[k] = pvt->have_pos ? pvt->pos[k] : 0;
-		x[3] = -0.075 * LIGHT_SPEED;
-		if (!solve(pvt, obs, num, iono, t0, x)) {
-			pvt->have_pos = false;
-			return;
-		}
+		if (used < 4 || !solve(pvt, obs, num, iono, t0, x))
+			return false;
 
 		/* Leave out low satellites, then the worst one that misfits */
 		drop = num;
@@ -602,19 +593,345 @@ void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 
 	for (i = 0; i < num; i++)
 		if (pvt->s[i].ok && m_abs(pvt->s[i].res) > 2 * MAX_RESIDUAL)
-			return;
+			return false;
 
 	ecef_to_geodetic(x, &lat, &lon, &h);
 	if (h < -1000 || h > 50000)
+		return false;
+
+	/* The same geometry gives the velocity from the Doppler */
+	for (i = 0; i < num; i++)
+		pvt->s[i].res = pvt->s[i].rate;
+	if (!least_squares(pvt, num, true, d))
+		return false;
+
+	for (k = 0; k < DUBHE_NUM_STATES; k++)
+		for (j = 0; j < DUBHE_NUM_STATES; j++)
+			pvt->p[k][j] = 0;
+	for (k = 0; k < 3; k++) {
+		pvt->x[X_POS + k] = x[k];
+		pvt->x[X_VEL + k] = d[k];
+		pvt->p[X_POS + k][X_POS + k] = 100 * 100;
+		pvt->p[X_VEL + k][X_VEL + k] = 5 * 5;
+	}
+	pvt->x[X_CLOCK] = x[3];
+	pvt->x[X_DRIFT] = d[3];
+	pvt->x[X_DELAY] = GLO_DELAY;
+	pvt->p[X_CLOCK][X_CLOCK] = 100 * 100;
+	pvt->p[X_DRIFT][X_DRIFT] = 10 * 10;
+	pvt->p[X_DELAY][X_DELAY] = GLO_DELAY_DEV * GLO_DELAY_DEV;
+	pvt->misfits = 0;
+
+	return true;
+}
+
+/* Move the state and its covariance forward by @dt seconds */
+static void predict(struct dubhe_pvt *pvt, double dt)
+{
+	static const u8 from[4] = { X_VEL, X_VEL + 1, X_VEL + 2, X_DRIFT };
+	static const u8 to[4] = { X_POS, X_POS + 1, X_POS + 2, X_CLOCK };
+	double (*p)[DUBHE_NUM_STATES] = pvt->p;
+	double q;
+	int i, k;
+
+	for (i = 0; i < 4; i++)
+		pvt->x[to[i]] += dt * pvt->x[from[i]];
+	for (i = 0; i < 4; i++)
+		for (k = 0; k < DUBHE_NUM_STATES; k++)
+			p[to[i]][k] += dt * p[from[i]][k];
+	for (i = 0; i < 4; i++)
+		for (k = 0; k < DUBHE_NUM_STATES; k++)
+			p[k][to[i]] += dt * p[k][from[i]];
+
+	for (i = 0; i < 4; i++) {
+		q = (i < 3 ? ACCEL_VAR : DRIFT_VAR) * dt;
+		p[to[i]][to[i]] += q * dt * dt / 3;
+		p[to[i]][from[i]] += q * dt / 2;
+		p[from[i]][to[i]] += q * dt / 2;
+		p[from[i]][from[i]] += q;
+	}
+	p[X_CLOCK][X_CLOCK] += CLOCK_VAR * dt;
+	p[X_DELAY][X_DELAY] += DELAY_VAR * dt;
+}
+
+/*
+ * Correct the state with one measurement, which depends on it through @h and is
+ * off by @res. Large errors are not trusted as much. Returns their ratio to
+ * what is to be expected.
+ */
+static double correct(struct dubhe_pvt *pvt, const double *h, double res,
+		      double var)
+{
+	double ph[DUBHE_NUM_STATES], s = 0, ratio, k;
+	int i, j;
+
+	for (i = 0; i < DUBHE_NUM_STATES; i++) {
+		ph[i] = 0;
+		for (j = 0; j < DUBHE_NUM_STATES; j++)
+			ph[i] += pvt->p[i][j] * h[j];
+	}
+	for (i = 0; i < DUBHE_NUM_STATES; i++)
+		s += h[i] * ph[i];
+
+	ratio = m_abs(res) / m_sqrt(s + var);
+	if (ratio > OUTLIER_DEV)
+		var *= (ratio / OUTLIER_DEV) * (ratio / OUTLIER_DEV);
+	s += var;
+
+	for (i = 0; i < DUBHE_NUM_STATES; i++) {
+		k = ph[i] / s;
+		pvt->x[i] += k * res;
+		for (j = 0; j < DUBHE_NUM_STATES; j++)
+			pvt->p[i][j] -= k * ph[j];
+	}
+
+	return ratio;
+}
+
+static double median(double *v, unsigned int num)
+{
+	unsigned int i, j;
+	double t;
+
+	for (i = 1; i < num; i++) {
+		t = v[i];
+		for (j = i; j > 0 && v[j - 1] > t; j--)
+			v[j] = v[j - 1];
+		v[j] = t;
+	}
+
+	return num ? v[num / 2] : 0;
+}
+
+/* Correct the state with all satellites. Returns false if it does not fit. */
+static bool track(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
+		  unsigned int num, const struct dubhe_iono *iono, double t0)
+{
+	double h[DUBHE_NUM_STATES], x0[3], dev[DUBHE_MAX_OBS], res, jump;
+	unsigned int i, used = 0, bad = 0;
+	int k;
+
+	look(pvt, obs, num, iono, t0, pvt->x);
+	for (k = 0; k < 3; k++)
+		x0[k] = pvt->x[k];
+
+	for (i = 0; i < num; i++) {
+		pvt->s[i].res = pvt->s[i].pr - pvt->s[i].range -
+				(obs[i].glo ? pvt->x[X_DELAY] : 0);
+		dev[i] = pvt->s[i].res - pvt->x[X_CLOCK];
+		pvt->s[i].ok = obs[i].elevation >= MIN_ELEVATION;
+	}
+
+	/* The receiver sets its clock now and then, and it wraps */
+	jump = median(dev, num);
+	if (m_abs(jump) > CLOCK_JUMP)
+		pvt->x[X_CLOCK] += jump;
+
+	for (i = 0; i < num; i++) {
+		if (!pvt->s[i].ok)
+			continue;
+		for (k = 0; k < DUBHE_NUM_STATES; k++)
+			h[k] = 0;
+		for (k = 0; k < 3; k++)
+			h[X_VEL + k] = pvt->s[i].row[k];
+		h[X_DRIFT] = 1;
+		res = pvt->s[i].rate - m_dot(h + X_VEL, pvt->x + X_VEL) -
+		      pvt->x[X_DRIFT];
+		correct(pvt, h, res, RATE_DEV * RATE_DEV * pvt->s[i].var);
+	}
+
+	for (i = 0; i < num; i++) {
+		if (!pvt->s[i].ok)
+			continue;
+		for (k = 0; k < DUBHE_NUM_STATES; k++)
+			h[k] = 0;
+		for (k = 0; k < 3; k++)
+			h[X_POS + k] = pvt->s[i].row[k];
+		h[X_CLOCK] = 1;
+		h[X_DELAY] = obs[i].glo ? 1 : 0;
+		res = pvt->s[i].pr - pvt->s[i].range - pvt->x[X_CLOCK] -
+		      h[X_DELAY] * pvt->x[X_DELAY];
+		for (k = 0; k < 3; k++)
+			res -= h[k] * (pvt->x[k] - x0[k]);
+		used++;
+		if (correct(pvt, h, res, RANGE_DEV * RANGE_DEV *
+			    pvt->s[i].var) > 2 * OUTLIER_DEV) {
+			pvt->s[i].ok = false;
+			bad++;
+		}
+	}
+
+	/* One bad satellite is normal, but most of them cannot all be wrong */
+	if (used >= 4 && 2 * bad > used)
+		pvt->misfits++;
+	else
+		pvt->misfits = 0;
+
+	return pvt->misfits < MAX_MISFITS;
+}
+
+/* Errors grow for weak signals and low satellites; this is 1 for good ones */
+static double variance(u8 cn0, double up)
+{
+	double v = 1;
+
+	if (cn0 < 15)
+		cn0 = 15;
+	for (; cn0 < 35; cn0 += 3)
+		v *= 1.6;
+	if (up < 0.1)
+		up = 0.1;
+
+	return v * (0.5 + 0.25 / (up * up));
+}
+
+/*
+ * It takes a satellite up to 12 s to send the time, but if the time and position
+ * are roughly known, only one of the 20 ms bits can be the right one. That is
+ * so while tracking, and after a restart as soon as one satellite has the time.
+ * Drops the observations that this does not work for, and returns how many are
+ * left.
+ */
+unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt,
+			       struct dubhe_obs *obs, unsigned int num)
+{
+	double pos[3], clk, t, code, travel, rx = 0, bits;
+	unsigned int i, j, k, n = 0;
+	bool have_time = false;
+
+	for (j = 0; pvt->have_pos && j < 2; j++) {
+		/* First find the time of reception, then use it */
+		for (i = 0; i < num; i++) {
+			if (obs[i].partial != !!j || (j && !have_time) ||
+			    (!j && have_time))
+				continue;
+			code = obs[i].tx_ms * 1e-3 +
+			       (obs[i].chips + obs[i].frac * P2(30)) / 1.023e6;
+			t = j ? rx - 0.075 : code;
+			sat_pos(obs[i].eph, t, pos, &clk);
+			for (k = 0; k < 3; k++)
+				pos[k] -= pvt->x[k];
+			travel = m_sqrt(m_dot(pos, pos)) / LIGHT_SPEED - clk;
+			if (!j) {
+				rx = code + travel;
+				have_time = true;
+				continue;
+			}
+			bits = (rx - travel - code) * 50;
+			k = bits < 0 ? 0 : (u32)(bits + 0.5);
+			if (m_abs(bits - k) > 0.25)
+				continue;
+			obs[i].tx_ms += k * 20;
+			obs[i].partial = false;
+		}
+	}
+
+	for (i = 0; i < num; i++)
+		if (!obs[i].partial)
+			obs[n++] = obs[i];
+
+	return n;
+}
+
+void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
+		     unsigned int num, const struct dubhe_iono *iono,
+		     struct dubhe_fix *fix)
+{
+	double d[4], t, t0, lat, lon, h, vn, ve, a, dt, enu[3], s, c, sl, cl;
+	const double *x = pvt->x, *v = pvt->x + X_VEL;
+	unsigned int i, used = 0;
+	s32 msec;
+	int j, k, m;
+
+	fix->valid = false;
+	fix->num_used = 0;
+	if (!num)
 		return;
 
-	for (k = 0; k < 3; k++)
-		pvt->pos[k] = x[k];
-	pvt->have_pos = true;
+	msec = obs[0].msec % DUBHE_MS_PER_WEEK;
+	t0 = obs[0].tx_ms * 1e-3;
+
+	for (i = 0; i < num; i++) {
+		double code = obs[i].chips + obs[i].frac * P2(30);
+		double wavelength = L1_WAVELENGTH, vel[3], pos[3], clk;
+
+		obs[i].used = false;
+		if (obs[i].glo) {
+			code /= 511e3;
+			wavelength = LIGHT_SPEED / GLO_FREQ(obs[i].freq);
+			glo_sat_pos(obs[i].glo, obs[i].glo_ms * 1e-3 + code,
+				    pvt->s[i].pos, vel, &pvt->s[i].clk,
+				    &pvt->s[i].clk_rate);
+		} else {
+			code /= 1.023e6;
+			t = obs[i].tx_ms * 1e-3 + code;
+			sat_pos(obs[i].eph, t, pvt->s[i].pos, &pvt->s[i].clk);
+			sat_pos(obs[i].eph, t + 0.5, pos, &clk);
+			for (k = 0; k < 3; k++)
+				vel[k] = (pos[k] - pvt->s[i].pos[k]) * 2;
+			pvt->s[i].clk_rate = (clk - pvt->s[i].clk) * 2;
+		}
+
+		/* The range includes the error of the receiver's own clock */
+		pvt->s[i].pr = ((msec - obs[i].tx_ms) * 1e-3 - code +
+				pvt->s[i].clk) * LIGHT_SPEED;
+		pvt->s[i].rate = -wavelength * 1000 * P2(21) * obs[i].doppler +
+				 pvt->s[i].clk_rate * LIGHT_SPEED;
+		for (k = 0; k < 3; k++)
+			pvt->s[i].vel[k] = vel[k];
+	}
+
+	dt = (obs[0].msec - pvt->msec) * 1e-3;
+	pvt->msec = obs[0].msec;
+	if (dt > MAX_GAP)
+		pvt->tracking = false;
+	if (pvt->tracking)
+		predict(pvt, dt);
+
+	/* The motion of the satellites is known: leave only that of the user */
+	look(pvt, obs, num, iono, t0, pvt->x);
+	for (i = 0; i < num; i++) {
+		pvt->s[i].var = variance(obs[i].cn0,
+					 pvt->tracking ? pvt->s[i].up : 1);
+		pvt->s[i].weight = 1 / pvt->s[i].var;
+	}
+
+	if (!pvt->tracking) {
+		double start[4] = {};
+
+		if (num < 4)
+			return;
+		for (i = 0; i < num; i++)
+			pvt->s[i].ok = true;
+		if (!solve(pvt, obs, num, iono, t0, start))
+			return;
+	}
+	for (i = 0; i < num; i++)
+		pvt->s[i].rate += m_dot(pvt->s[i].row, pvt->s[i].vel);
+
+	if (!pvt->tracking) {
+		if (!acquire(pvt, obs, num, iono, t0))
+			return;
+		pvt->tracking = true;
+	}
+	if (!track(pvt, obs, num, iono, t0)) {
+		pvt->tracking = false;
+		return;
+	}
+
+	for (i = 0; i < num; i++)
+		if (pvt->s[i].ok)
+			used++;
+	ecef_to_geodetic(x, &lat, &lon, &h);
+	if (h < -1000 || h > 50000) {
+		pvt->tracking = false;
+		return;
+	}
+	if (used < 3 || pvt->p[0][0] + pvt->p[1][1] + pvt->p[2][2] >
+			MAX_POS_DEV * MAX_POS_DEV)
+		return;
 
 	/* The geometry alone, turned to east, north and up */
-	if (!least_squares(pvt, num, false, d))
-		return;
 	m_sincos(lat, &s, &c);
 	m_sincos(lon, &sl, &cl);
 	{
@@ -623,33 +940,21 @@ void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 			{ -s * cl, -s * sl, c },
 			{ c * cl, c * sl, s },
 		};
+		bool ok = least_squares(pvt, num, false, d);
 
-		for (j = 0; j < 4; j++)
-			for (k = 0; k < 4; k++)
-				ql[j][k] = pvt->n[j][4 + k];
 		for (m = 0; m < 3; m++) {
-			enu[m] = 0;
-			for (j = 0; j < 3; j++)
+			enu[m] = ok ? 0 : 1e4;
+			for (j = 0; ok && j < 3; j++)
 				for (k = 0; k < 3; k++)
-					enu[m] += r[m][j] * ql[j][k] * r[m][k];
+					enu[m] += r[m][j] * pvt->n[j][4 + k] *
+						  r[m][k];
 		}
-		fix->hdop = dop(enu[0] + enu[1]);
-		fix->vdop = dop(enu[2]);
-		fix->pdop = dop(enu[0] + enu[1] + enu[2]);
-
-		/* The same geometry gives the velocity from the Doppler */
-		for (i = 0; i < num; i++) {
-			const double *row = pvt->s[i].row;
-
-			pvt->s[i].res = pvt->s[i].rate +
-					pvt->s[i].clk_rate * LIGHT_SPEED +
-					m_dot(row, pvt->s[i].vel);
-		}
-		if (!least_squares(pvt, num, true, d))
-			return;
-		ve = m_dot(r[0], d);
-		vn = m_dot(r[1], d);
+		ve = m_dot(r[0], v);
+		vn = m_dot(r[1], v);
 	}
+	fix->hdop = dop(enu[0] + enu[1]);
+	fix->vdop = dop(enu[2]);
+	fix->pdop = dop(enu[0] + enu[1] + enu[2]);
 
 	for (i = 0; i < num; i++)
 		obs[i].used = pvt->s[i].ok;
@@ -662,7 +967,8 @@ void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 	fix->lat = m_round(lat * 180 / PI * 1e7);
 	fix->lon = m_round(lon * 180 / PI * 1e7);
 	fix->height_mm = m_round(h * 1000);
-	fix->tow_ms = ref - m_round(x[3] / LIGHT_SPEED * 1000);
+	fix->tow_ms = msec - m_round(x[X_CLOCK] / LIGHT_SPEED * 1000);
 	fix->num_used = used;
 	fix->valid = true;
+	pvt->have_pos = true;
 }

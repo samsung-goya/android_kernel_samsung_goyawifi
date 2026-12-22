@@ -10,6 +10,7 @@
 #include <linux/bitops.h>
 #include <linux/fpu.h>
 #include <linux/kernel.h>
+#include <linux/log2.h>
 #include <linux/math.h>
 #include <linux/math64.h>
 #include <linux/string.h>
@@ -21,6 +22,7 @@
 #define DUBHE_MEAS_HDR_LEN	48
 #define DUBHE_MEAS_REC_LEN	72
 #define DUBHE_SYSTEM_GPS	0
+#define DUBHE_SYSTEM_GLONASS	1
 
 #define GPS_EPOCH		315964800LL	/* 6 January 1980 */
 #define GPS_WEEK_SECONDS	604800
@@ -28,9 +30,23 @@
 /* Weeks are sent modulo 1024. This one is in January 2026. */
 #define GPS_MIN_WEEK		2400
 #define GPS_LEAP_SECONDS	18
+/* Times are 6 s apart, and bits arrive up to a second late, in ms */
+#define GPS_TIME_TOLERANCE	2500
 #define GPS_PREAMBLE		0x8b
 #define GPS_EPH_MAX_AGE		(4 * 3600)
 #define GPS_PAGE_IONO_UTC	56
+
+#define GLO_DAY_MS		86400000
+#define GLO_DAY_SYMBOLS		(GLO_DAY_MS / 10)
+#define GLO_UTC_OFFSET_MS	(3 * 3600 * 1000)	/* Moscow time */
+#define GLO_EPH_MAX_AGE		(30 * 60)
+#define GLO_MARK_LEN		30
+#define GLO_MARK		0x3e375096	/* 111110001101110101000010010110 */
+#define GLO_STRING_BITS		85
+#define GLO_CHECK_BITS		8
+#define GLO_NMEA_OFFSET		64
+/* Reports give the frequency channel, counted from one */
+#define GLO_FREQ_OFFSET		8
 
 void dubhe_nav_init(struct dubhe_nav *nav)
 {
@@ -42,7 +58,8 @@ void dubhe_nav_init(struct dubhe_nav *nav)
 void dubhe_nav_restart(struct dubhe_nav *nav)
 {
 	memset(nav->ch, 0, sizeof(nav->ch));
-	memset(nav->pvt.smooth, 0, sizeof(nav->pvt.smooth));
+	memset(nav->glo, 0, sizeof(nav->glo));
+	nav->pvt.tracking = false;
 	nav->fix.valid = false;
 }
 
@@ -198,10 +215,19 @@ static bool confirm_time(struct dubhe_nav *nav, unsigned int idx, s32 offset)
 {
 	struct dubhe_channel *ch = &nav->ch[idx], *other;
 	unsigned int i;
-	s32 diff;
+	s32 diff, time;
 
 	if (ch->have_candidate && ch->candidate == offset)
 		return true;
+
+	/* After a restart, the host clock still knows the time well enough */
+	if (nav->have_ref) {
+		div_s64_rem(nav->now - nav->ref_now + nav->ref_tow_ms,
+			    DUBHE_MS_PER_WEEK, &time);
+		diff = (ch->num_bits + offset) % GPS_WEEK_BITS * 20 - time;
+		if (abs(diff) < GPS_TIME_TOLERANCE)
+			return true;
+	}
 
 	for (i = 0; i < DUBHE_NUM_SV; i++) {
 		other = &nav->ch[i];
@@ -287,6 +313,213 @@ static void add_bits(struct dubhe_nav *nav, unsigned int idx, const u8 *rec)
 	ch->edge = edge;
 }
 
+/*
+ * Check and unpack the string in the history. The data are sent as differences,
+ * and every bit as two opposite symbols, followed by a fixed time mark. Bits are
+ * numbered as in the ICD: 85 comes first, and 8 to 1 are the Hamming code.
+ */
+static bool glo_unpack_string(const struct dubhe_glo_channel *ch, u8 *bits)
+{
+	unsigned int i, code = 3, check = 0, parity = 0;
+	u8 first, second, prev = 0, sym;
+	u32 mark = 0;
+
+#define SYMBOL(n) (ch->history[(ch->pos + (n)) % DUBHE_STRING_SYMBOLS])
+	for (i = 0; i < GLO_MARK_LEN; i++)
+		mark = mark << 1 | SYMBOL(2 * GLO_STRING_BITS + i);
+	if (mark != GLO_MARK && mark != (~GLO_MARK & GENMASK(29, 0)))
+		return false;
+
+	for (i = 0; i < GLO_STRING_BITS; i++) {
+		first = SYMBOL(2 * i);
+		second = SYMBOL(2 * i + 1);
+		if (first == second)
+			return false;
+		sym = first;
+		bits[GLO_STRING_BITS - i] = i ? sym ^ prev : 0;
+		prev = sym;
+	}
+#undef SYMBOL
+
+	/* Data bits stand for the numbers that are not a power of two */
+	for (i = GLO_CHECK_BITS + 1; i <= GLO_STRING_BITS; i++) {
+		if (is_power_of_2(code))
+			code++;
+		if (bits[i])
+			check ^= code;
+		code++;
+	}
+	for (i = 1; i < GLO_CHECK_BITS; i++)
+		check ^= bits[i] << (i - 1);
+	for (i = 1; i <= GLO_STRING_BITS; i++)
+		parity ^= bits[i];
+
+	return !check && !parity;
+}
+
+static u32 glo_field(const u8 *bits, int high, int low)
+{
+	u32 val = 0;
+
+	for (; high >= low; high--)
+		val = val << 1 | bits[high];
+
+	return val;
+}
+
+/* Signed values have a sign bit in front, not two's complement */
+static s32 glo_sfield(const u8 *bits, int high, int low)
+{
+	s32 val = glo_field(bits, high - 1, low);
+
+	return bits[high] ? -val : val;
+}
+
+static void glo_decode_string(struct dubhe_glo_channel *ch, const u8 *bits)
+{
+	struct dubhe_glo_eph *e = &ch->next;
+	unsigned int num = glo_field(bits, 84, 81);
+	s32 time;
+
+	if (num < 1 || num > 4)
+		return;
+
+	if (num == 1) {
+		/* This is the time at the start of the frame, 2 s ago */
+		time = glo_field(bits, 76, 72) * 3600 +
+		       glo_field(bits, 71, 66) * 60 + bits[65] * 30 + 2;
+		ch->time_offset = time * 100 -
+				  (s32)(ch->num_symbols % GLO_DAY_SYMBOLS);
+		if (ch->time_offset < 0)
+			ch->time_offset += GLO_DAY_SYMBOLS;
+		ch->have_time = true;
+		ch->next_mask = 0;
+	}
+
+	if (num <= 3) {
+		e->pos[num - 1] = glo_sfield(bits, 35, 9);
+		e->vel[num - 1] = glo_sfield(bits, 64, 41);
+		e->acc[num - 1] = glo_sfield(bits, 40, 36);
+	}
+
+	switch (num) {
+	case 2:
+		e->unhealthy = bits[80];
+		e->tb = glo_field(bits, 76, 70) * 900;
+		break;
+	case 3:
+		e->unhealthy |= bits[65];
+		e->gamma = glo_sfield(bits, 79, 69);
+		break;
+	case 4:
+		e->tau = glo_sfield(bits, 80, 59);
+		e->slot = glo_field(bits, 15, 11);
+		break;
+	}
+
+	/* All four have to come from the same frame */
+	if (ch->next_mask != BIT(num - 1) - 1) {
+		ch->next_mask = 0;
+		return;
+	}
+	ch->next_mask |= BIT(num - 1);
+	if (num == 4) {
+		e->valid = e->slot >= 1 && e->slot <= 24;
+		ch->eph = *e;
+		ch->next_mask = 0;
+	}
+}
+
+static void glo_add_symbols(struct dubhe_glo_channel *ch, const u8 *rec)
+{
+	unsigned int num = min(rec[6], 128), i, skip = 0;
+	u32 edge = get_unaligned_le32(rec + 20);
+	s32 delta = edge - ch->edge, gap;
+	u8 bits[GLO_STRING_BITS + 1];
+
+	if (!num)
+		return;
+
+	/* After a longer gap this may be another satellite */
+	gap = DIV_ROUND_CLOSEST(delta, 10);
+	if (!ch->num_symbols || delta <= 0 || delta > 10000 ||
+	    abs(delta - gap * 10) > 3) {
+		memset(ch, 0, sizeof(*ch));
+	} else {
+		gap -= num;
+		if (gap > 0) {
+			ch->num_symbols += gap;
+			ch->run = 0;
+			ch->next_mask = 0;
+		} else {
+			skip = -gap;
+		}
+	}
+	ch->edge = edge;
+
+	for (i = skip; i < num; i++) {
+		ch->history[ch->pos] = rec[32 + i / 8] >> (i % 8) & 1;
+		ch->pos = (ch->pos + 1) % DUBHE_STRING_SYMBOLS;
+		ch->num_symbols++;
+		ch->run++;
+		if (ch->run >= DUBHE_STRING_SYMBOLS &&
+		    glo_unpack_string(ch, bits))
+			glo_decode_string(ch, bits);
+	}
+}
+
+/* GPS has to be there first, as this only gives the time of day */
+static void glo_add_obs(struct dubhe_nav *nav, unsigned int idx, const u8 *rec,
+			u32 msec)
+{
+	const struct dubhe_glo_channel *ch = &nav->glo[idx];
+	const struct dubhe_glo_eph *eph = &ch->eph;
+	s32 chips = (s16)get_unaligned_le16(rec + 14);
+	struct dubhe_obs *obs;
+	s32 time, age, n, diff;
+
+	if (!nav->num_obs || nav->num_obs == DUBHE_MAX_OBS || !ch->have_time ||
+	    !eph->valid || eph->unhealthy)
+		return;
+
+	n = msec - ch->edge;
+	if (n < -100 || n > 100)
+		return;
+
+	time = (ch->num_symbols + ch->time_offset) % GLO_DAY_SYMBOLS * 10;
+	age = abs(time / 1000 - eph->tb);
+	if (min(age, GLO_DAY_MS / 1000 - age) > GLO_EPH_MAX_AGE)
+		return;
+
+	n = rec[7] * 1000 + chips * 1000 / 511 - n * 1000;
+	n = DIV_ROUND_CLOSEST(n, 10000);
+	time += rec[7] - 10 * n;
+
+	/* Satellites are at most 30 ms apart, which gives the day as well */
+	diff = time - GLO_UTC_OFFSET_MS + nav->leap_seconds * 1000 -
+	       nav->obs[0].tx_ms % GLO_DAY_MS;
+	diff %= GLO_DAY_MS;
+	if (diff > GLO_DAY_MS / 2)
+		diff -= GLO_DAY_MS;
+	else if (diff < -GLO_DAY_MS / 2)
+		diff += GLO_DAY_MS;
+	if (abs(diff) > 50)
+		return;
+
+	obs = &nav->obs[nav->num_obs++];
+	memset(obs, 0, sizeof(*obs));
+	obs->glo = eph;
+	obs->freq = (int)idx + 1 - GLO_FREQ_OFFSET;
+	obs->sv = eph->slot + GLO_NMEA_OFFSET;
+	obs->cn0 = min(get_unaligned_le16(rec + 12) / 10, 99);
+	obs->tx_ms = nav->obs[0].tx_ms + diff;
+	obs->glo_ms = time;
+	obs->chips = chips;
+	obs->frac = get_unaligned_le32(rec + 16) >> 1;
+	obs->doppler = get_unaligned_le32(rec + 24);
+	obs->msec = msec;
+}
+
 static void add_obs(struct dubhe_nav *nav, unsigned int idx, const u8 *rec,
 		    u32 msec)
 {
@@ -296,8 +529,7 @@ static void add_obs(struct dubhe_nav *nav, unsigned int idx, const u8 *rec,
 	struct dubhe_obs *obs;
 	s32 time, age, n;
 
-	if (nav->num_obs == DUBHE_MAX_OBS || !ch->have_tow || !eph->valid ||
-	    eph->health)
+	if (nav->num_obs == DUBHE_MAX_OBS || !eph->valid || eph->health)
 		return;
 
 	/* The last bit ended just now; anything else is a corrupt report */
@@ -305,7 +537,8 @@ static void add_obs(struct dubhe_nav *nav, unsigned int idx, const u8 *rec,
 	if (n < -100 || n > 100)
 		return;
 
-	time = channel_time(ch);
+	/* Any other satellite will do for this rough check */
+	time = ch->have_tow ? channel_time(ch) : nav->fix.tow_ms;
 	age = abs(time / 1000 - eph->toe * 16);
 	if (min(age, GPS_WEEK_SECONDS - age) > GPS_EPH_MAX_AGE)
 		return;
@@ -316,11 +549,12 @@ static void add_obs(struct dubhe_nav *nav, unsigned int idx, const u8 *rec,
 	 */
 	n = rec[7] * 1000 + chips * 1000 / 1023 - n * 1000;
 	n = DIV_ROUND_CLOSEST(n, 20000);
-	time += rec[7] - 20 * n;
+	time = ch->have_tow ? time + rec[7] - 20 * n : rec[7];
 
 	obs = &nav->obs[nav->num_obs++];
 	memset(obs, 0, sizeof(*obs));
 	obs->eph = eph;
+	obs->partial = !ch->have_tow;
 	obs->sv = idx + 1;
 	obs->cn0 = min(get_unaligned_le16(rec + 12) / 10, 99);
 	obs->tx_ms = time;
@@ -401,12 +635,77 @@ static s64 utc_time(const struct dubhe_nav *nav)
 		nav->leap_seconds) * 100 + (nav->fix.tow_ms + 5) / 10;
 }
 
-static int nmea_report(struct dubhe_nav *nav, const u8 *view_sv,
-		       const u8 *view_cn0, unsigned int num_view)
+struct dubhe_view {
+	u8 sv;
+	u8 cn0;
+};
+
+static int nmea_active(struct dubhe_nav *nav, int len, const char *talker,
+		       bool glonass)
+{
+	const struct dubhe_fix *fix = &nav->fix;
+	unsigned int i, num = 0;
+	int start = len;
+
+	len = nmea_add(nav, len, "$%sGSA,A,%c", talker, fix->valid ? '3' : '1');
+	for (i = 0; i < nav->num_obs && num < 12; i++) {
+		if (!fix->valid || !nav->obs[i].used ||
+		    !!nav->obs[i].glo != glonass)
+			continue;
+		len = nmea_add(nav, len, ",%02u", nav->obs[i].sv);
+		num++;
+	}
+	for (; num < 12; num++)
+		len = nmea_add(nav, len, ",");
+	if (fix->valid)
+		len = nmea_add(nav, len, ",%u.%02u,%u.%02u,%u.%02u",
+			       fix->pdop / 100, fix->pdop % 100,
+			       fix->hdop / 100, fix->hdop % 100,
+			       fix->vdop / 100, fix->vdop % 100);
+	else
+		len = nmea_add(nav, len, ",,,");
+
+	return nmea_end(nav, start, len);
+}
+
+static int nmea_view(struct dubhe_nav *nav, int len, const char *talker,
+		     const struct dubhe_view *view, unsigned int num)
+{
+	unsigned int i, j;
+	int start = len;
+
+	for (i = 0; i < num; i++) {
+		if (i % 4 == 0) {
+			start = len;
+			len = nmea_add(nav, len, "$%sGSV,%u,%u,%02u", talker,
+				       DIV_ROUND_UP(num, 4), i / 4 + 1, num);
+		}
+		for (j = 0; j < nav->num_obs; j++)
+			if (nav->obs[j].sv == view[i].sv)
+				break;
+		if (nav->fix.valid && j < nav->num_obs)
+			len = nmea_add(nav, len, ",%02u,%02d,%03d,%02u",
+				       view[i].sv,
+				       max(nav->obs[j].elevation, 0),
+				       nav->obs[j].azimuth, view[i].cn0);
+		else
+			len = nmea_add(nav, len, ",%02u,,,%02u", view[i].sv,
+				       view[i].cn0);
+		if (i % 4 == 3 || i == num - 1)
+			len = nmea_end(nav, start, len);
+	}
+
+	return len;
+}
+
+static int nmea_report(struct dubhe_nav *nav, const struct dubhe_view *gps,
+		       unsigned int num_gps, const struct dubhe_view *glo,
+		       unsigned int num_glo)
 {
 	const struct dubhe_fix *fix = &nav->fix;
 	char time[16] = "", date[8] = "";
-	unsigned int i, j, num;
+	const char *talker = "GP";
+	unsigned int i;
 	int len = 0, start;
 
 	if (fix->valid) {
@@ -423,13 +722,17 @@ static int nmea_report(struct dubhe_nav *nav, const u8 *view_sv,
 			snprintf(date, sizeof(date), "%02u%02u%02u",
 				 (u8)tm.tm_mday, (u8)(tm.tm_mon + 1),
 				 (u8)(tm.tm_year % 100));
+
+		for (i = 0; i < nav->num_obs; i++)
+			if (nav->obs[i].used && nav->obs[i].glo)
+				talker = "GN";
 	}
 
 	/*
 	 * There is no geoid model, so give the height above the ellipsoid and
 	 * a separation of zero, which adds up to the right thing
 	 */
-	len = nmea_add(nav, len, "$GPGGA,%s", time);
+	len = nmea_add(nav, len, "$%sGGA,%s", talker, time);
 	len = nmea_position(nav, len);
 	if (fix->valid)
 		len = nmea_add(nav, len, ",1,%02u,%u.%02u,%s%u.%u,M,0.0,M,,",
@@ -441,49 +744,17 @@ static int nmea_report(struct dubhe_nav *nav, const u8 *view_sv,
 		len = nmea_add(nav, len, ",0,00,,,M,,M,,");
 	len = nmea_end(nav, 0, len);
 
-	start = len;
-	len = nmea_add(nav, len, "$GPGSA,A,%c", fix->valid ? '3' : '1');
-	for (i = 0, num = 0; i < nav->num_obs; i++) {
-		if (!fix->valid || !nav->obs[i].used)
-			continue;
-		len = nmea_add(nav, len, ",%02u", nav->obs[i].sv);
-		num++;
-	}
-	for (; num < 12; num++)
-		len = nmea_add(nav, len, ",");
-	if (fix->valid)
-		len = nmea_add(nav, len, ",%u.%02u,%u.%02u,%u.%02u",
-			       fix->pdop / 100, fix->pdop % 100,
-			       fix->hdop / 100, fix->hdop % 100,
-			       fix->vdop / 100, fix->vdop % 100);
-	else
-		len = nmea_add(nav, len, ",,,");
-	len = nmea_end(nav, start, len);
+	/* With both systems in use there is one of these for each */
+	len = nmea_active(nav, len, talker, false);
+	if (talker[1] == 'N')
+		len = nmea_active(nav, len, talker, true);
 
-	for (i = 0; i < num_view; i++) {
-		if (i % 4 == 0) {
-			start = len;
-			len = nmea_add(nav, len, "$GPGSV,%u,%u,%02u",
-				       DIV_ROUND_UP(num_view, 4), i / 4 + 1,
-				       num_view);
-		}
-		for (j = 0; j < nav->num_obs; j++)
-			if (nav->obs[j].sv == view_sv[i])
-				break;
-		if (fix->valid && j < nav->num_obs)
-			len = nmea_add(nav, len, ",%02u,%02d,%03d,%02u",
-				       view_sv[i],
-				       max(nav->obs[j].elevation, 0),
-				       nav->obs[j].azimuth, view_cn0[i]);
-		else
-			len = nmea_add(nav, len, ",%02u,,,%02u", view_sv[i],
-				       view_cn0[i]);
-		if (i % 4 == 3 || i == num_view - 1)
-			len = nmea_end(nav, start, len);
-	}
+	len = nmea_view(nav, len, "GP", gps, num_gps);
+	len = nmea_view(nav, len, "GL", glo, num_glo);
 
 	start = len;
-	len = nmea_add(nav, len, "$GPRMC,%s,%c", time, fix->valid ? 'A' : 'V');
+	len = nmea_add(nav, len, "$%sRMC,%s,%c", talker, time,
+		       fix->valid ? 'A' : 'V');
 	len = nmea_position(nav, len);
 	if (fix->valid) {
 		u32 knots = min(fix->speed_mm_s, 2000000) * 1944U / 10000;
@@ -508,16 +779,20 @@ static int nmea_report(struct dubhe_nav *nav, const u8 *view_sv,
  * @nav: navigation state
  * @msg: measurement message
  * @len: its length
+ * @now: time in ms from a clock that never stops
  *
  * Return: the length of the NMEA sentences in @nav->nmea
  */
-int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len)
+int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
+		     s64 now)
 {
-	u8 view_sv[DUBHE_MAX_OBS], view_cn0[DUBHE_MAX_OBS];
+	struct dubhe_view gps[DUBHE_NUM_SV], glo[DUBHE_NUM_GLO];
+	const u8 *glo_rec[DUBHE_NUM_GLO] = {};
+	unsigned int pos, num_gps = 0, num_glo = 0, idx;
 	u32 msec = get_unaligned_le32(msg + 8), seen = 0;
-	unsigned int pos, num_view = 0, idx;
 	const u8 *rec;
 
+	nav->now = now;
 	nav->num_obs = 0;
 	for (pos = DUBHE_MEAS_HDR_LEN; pos + DUBHE_MEAS_REC_LEN <= len;
 	     pos += DUBHE_MEAS_REC_LEN) {
@@ -525,6 +800,9 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len)
 		idx = rec[0] - 1;
 
 		/* Satellites are reported twice; the first one is enough */
+		if (rec[4] == DUBHE_SYSTEM_GLONASS && idx < DUBHE_NUM_GLO &&
+		    !glo_rec[idx])
+			glo_rec[idx] = rec;
 		if (rec[4] != DUBHE_SYSTEM_GPS || idx >= DUBHE_NUM_SV ||
 		    seen & BIT(idx))
 			continue;
@@ -535,14 +813,28 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len)
 		add_bits(nav, idx, rec);
 		add_obs(nav, idx, rec, msec);
 
-		if (num_view < DUBHE_MAX_OBS) {
-			view_sv[num_view] = rec[0];
-			view_cn0[num_view++] =
-				min(get_unaligned_le16(rec + 12) / 10, 99);
-		}
+		gps[num_gps].sv = rec[0];
+		gps[num_gps++].cn0 = min(get_unaligned_le16(rec + 12) / 10, 99);
+	}
+	kernel_fpu_begin();
+	nav->num_obs = dubhe_pvt_resolve(&nav->pvt, nav->obs, nav->num_obs);
+	kernel_fpu_end();
+	unwrap_times(nav);
+
+	for (idx = 0; idx < DUBHE_NUM_GLO; idx++) {
+		rec = glo_rec[idx];
+		if (!rec || !rec[6])
+			continue;
+		glo_add_symbols(&nav->glo[idx], rec);
+		glo_add_obs(nav, idx, rec, msec);
+
+		/* The slot number is only known from the orbit */
+		if (!nav->glo[idx].eph.valid)
+			continue;
+		glo[num_glo].sv = nav->glo[idx].eph.slot + GLO_NMEA_OFFSET;
+		glo[num_glo++].cn0 = min(get_unaligned_le16(rec + 12) / 10, 99);
 	}
 
-	unwrap_times(nav);
 	kernel_fpu_begin();
 	dubhe_pvt_solve(&nav->pvt, nav->obs, nav->num_obs, &nav->iono,
 			&nav->fix);
@@ -554,7 +846,11 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len)
 			nav->fix.tow_ms -= DUBHE_MS_PER_WEEK;
 		else if (nav->fix.tow_ms < 0)
 			nav->fix.tow_ms += DUBHE_MS_PER_WEEK;
+
+		nav->ref_tow_ms = nav->fix.tow_ms;
+		nav->ref_now = now;
+		nav->have_ref = true;
 	}
 
-	return nmea_report(nav, view_sv, view_cn0, num_view);
+	return nmea_report(nav, gps, num_gps, glo, num_glo);
 }

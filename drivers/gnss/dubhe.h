@@ -9,14 +9,18 @@
 #include <linux/types.h>
 
 #define DUBHE_NUM_SV		32
-#define DUBHE_MAX_OBS		12
+#define DUBHE_NUM_GLO		14	/* frequency channels -7 to 6 */
+#define DUBHE_MAX_OBS		24
 #define DUBHE_MS_PER_WEEK	604800000
 
 #define DUBHE_SUBFRAME_BITS	300
 /* Checking a subframe needs the last two bits of the one before it */
 #define DUBHE_HISTORY_BITS	(DUBHE_SUBFRAME_BITS + 2)
 
-#define DUBHE_NMEA_LEN		1024
+/* A GLONASS string takes 2 s, and is sent as 200 symbols of 10 ms */
+#define DUBHE_STRING_SYMBOLS	200
+
+#define DUBHE_NMEA_LEN		2048
 
 /* Broadcast orbit and clock, as transmitted (see IS-GPS-200) */
 struct dubhe_eph {
@@ -30,6 +34,16 @@ struct dubhe_eph {
 	s32 cic, om0, cis, i0, crc, w, omd, idot;
 };
 
+/* GLONASS orbit and clock, as transmitted (see the GLONASS ICD) */
+struct dubhe_glo_eph {
+	bool valid;
+	bool unhealthy;
+	u8 slot;
+	s32 tb;			/* reference time, seconds of the Moscow day */
+	s32 pos[3], vel[3], acc[3];
+	s32 gamma, tau;
+};
+
 struct dubhe_iono {
 	bool valid;
 	s8 alpha[4];
@@ -37,10 +51,14 @@ struct dubhe_iono {
 };
 
 struct dubhe_obs {
-	const struct dubhe_eph *eph;
-	u8 sv;
+	const struct dubhe_eph *eph;		/* one of these two is set */
+	const struct dubhe_glo_eph *glo;
+	bool partial;		/* only the time within a bit is known */
+	s8 freq;		/* GLONASS frequency channel */
+	u8 sv;			/* number used in NMEA */
 	u8 cn0;			/* dB-Hz */
-	s32 tx_ms;		/* transmit time in the week, whole part */
+	s32 tx_ms;		/* transmit time in the GPS week, whole part */
+	s32 glo_ms;		/* the same in the Moscow day */
 	s32 chips;		/* and the rest, in chips and 2^-30 chips */
 	s32 frac;
 	s32 doppler;		/* 2^-21 cycles per ms */
@@ -49,14 +67,6 @@ struct dubhe_obs {
 	bool used;
 	s16 elevation;		/* degrees */
 	s16 azimuth;
-};
-
-/* Range smoothing with the Doppler, kept for each satellite */
-struct dubhe_smooth {
-	u32 msec;
-	u32 count;
-	double range;
-	double rate;
 };
 
 struct dubhe_fix {
@@ -70,14 +80,24 @@ struct dubhe_fix {
 	u16 pdop, hdop, vdop;	/* 0.01 */
 };
 
+#define DUBHE_NUM_STATES	9
+
 /* Everything the floating-point code needs; too large for the stack */
 struct dubhe_pvt {
-	struct dubhe_smooth smooth[DUBHE_NUM_SV];
-	double pos[3];
-	bool have_pos;
+	/*
+	 * Tracking filter: position, velocity, clock error, clock drift and
+	 * the delay of GLONASS relative to GPS, in metres and seconds
+	 */
+	bool tracking;
+	u8 misfits;
+	u32 msec;
+	bool have_pos;		/* the position in x is, or was, right */
+	double x[DUBHE_NUM_STATES];
+	double p[DUBHE_NUM_STATES][DUBHE_NUM_STATES];
+	/* Scratch space for each satellite */
 	struct {
-		double pos[3], vel[3], clk, clk_rate, pr, rate, weight;
-		double row[4], res;
+		double pos[3], vel[3], clk, clk_rate, pr, rate;
+		double range, up, row[4], res, weight, var;
 		bool ok;
 	} s[DUBHE_MAX_OBS];
 	double n[4][8];
@@ -99,9 +119,23 @@ struct dubhe_channel {
 	u8 next_iode[3];
 };
 
+struct dubhe_glo_channel {
+	u8 history[DUBHE_STRING_SYMBOLS];
+	u8 pos;
+	u32 num_symbols;
+	u32 run;
+	u32 edge;
+	bool have_time;
+	s32 time_offset;	/* symbol number in the day at stream start */
+	struct dubhe_glo_eph next;
+	struct dubhe_glo_eph eph;
+	u8 next_mask;
+};
+
 struct dubhe_nav {
 	struct dubhe_channel ch[DUBHE_NUM_SV];
 	struct dubhe_eph eph[DUBHE_NUM_SV];
+	struct dubhe_glo_channel glo[DUBHE_NUM_GLO];
 	struct dubhe_iono iono;
 	s8 leap_seconds;
 	u16 week;		/* 0 while unknown */
@@ -109,15 +143,22 @@ struct dubhe_nav {
 	struct dubhe_obs obs[DUBHE_MAX_OBS];
 	unsigned int num_obs;
 	struct dubhe_fix fix;
+	s64 now;		/* host clock in ms, runs while the receiver is off */
+	bool have_ref;
+	s64 ref_now;		/* host clock at the last fix */
+	s32 ref_tow_ms;		/* and the time in the week then */
 	struct dubhe_pvt pvt;
 	char nmea[DUBHE_NMEA_LEN];
 };
 
 void dubhe_nav_init(struct dubhe_nav *nav);
 void dubhe_nav_restart(struct dubhe_nav *nav);
-int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len);
+int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
+		     s64 now);
 
-/* Floating point: only call this between kernel_fpu_begin() and _end() */
+/* Floating point: only call these between kernel_fpu_begin() and _end() */
+unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt,
+			       struct dubhe_obs *obs, unsigned int num_obs);
 void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 		     unsigned int num_obs, const struct dubhe_iono *iono,
 		     struct dubhe_fix *fix);

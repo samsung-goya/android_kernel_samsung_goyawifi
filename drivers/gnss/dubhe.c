@@ -233,7 +233,8 @@ static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
 		return;
 	dubhe->last_msec = msec;
 
-	nmea_len = dubhe_nav_update(&dubhe->nav, msg, len);
+	nmea_len = dubhe_nav_update(&dubhe->nav, msg, len,
+				    ktime_to_ms(ktime_get_boottime()));
 	dubhe->nav_time = ktime_get_boottime_seconds();
 	gnss_insert_raw(dubhe->gdev, dubhe->nav.nmea, nmea_len);
 }
