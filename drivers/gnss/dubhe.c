@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Marvell Dubhe GNSS receiver driver
+ *
+ * The receiver has no program storage: its boot ROM asks for the firmware over
+ * the UART after every power-on. Once running, it speaks a framed binary
+ * protocol. User space only sees NMEA sentences.
+ */
+
+#include <linux/cleanup.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/err.h>
+#include <linux/firmware.h>
+#include <linux/gnss.h>
+#include <linux/gpio/consumer.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/regulator/consumer.h>
+#include <linux/serdev.h>
+#include <linux/slab.h>
+#include <linux/unaligned.h>
+#include <linux/workqueue.h>
+
+#define DUBHE_FIRMWARE		"mrvl/gps-dubhe.bin"
+#define DUBHE_FW_MAGIC		"METAIMAGE"
+#define DUBHE_FW_HDR_LEN	24
+
+#define DUBHE_BOOT_BAUD		115200
+#define DUBHE_RUN_BAUD		921600
+
+/* Boot ROM: 0xa5, length, ~length from the chip; 0x5a and data from the host */
+#define DUBHE_BOOT_REQ		0xa5
+#define DUBHE_BOOT_ACK		0x5a
+#define DUBHE_BOOT_NAK		0xbf
+#define DUBHE_BOOT_REQ_LEN	5
+
+/* Firmware: DLE, payload with DLEs doubled, 0, two check bytes, DLE, ETX */
+#define DUBHE_DLE		0x10
+#define DUBHE_ETX		0x03
+#define DUBHE_TRAILER_LEN	3
+#define DUBHE_HDR_LEN		8
+
+/* Up to 30 satellites, with two 72 byte records each, after 48 bytes */
+#define DUBHE_MAX_RX		(48 + 30 * 2 * 72 + DUBHE_TRAILER_LEN)
+
+/* Messages to the receiver */
+#define DUBHE_MSG_CONFIG	0x00
+#define DUBHE_MSG_CONFIG_LEN	580
+#define DUBHE_MSG_CLOCK		0x1d
+#define DUBHE_MSG_CLOCK_LEN	12
+#define DUBHE_MSG_MEAS_ACK	0x1e
+#define DUBHE_MSG_MEAS_ACK_LEN	16
+#define DUBHE_MSG_AIDING	0x54
+#define DUBHE_MSG_AIDING_LEN	128
+
+/* Messages from the receiver */
+#define DUBHE_MSG_MEAS		0x37
+#define DUBHE_MSG_STATUS	0x3d
+
+#define DUBHE_STATUS_READY	0
+#define DUBHE_STATUS_IDLE	1
+#define DUBHE_STATUS_RUNNING	2
+
+#define DUBHE_START_TRIES	3
+#define DUBHE_TIMEOUT		msecs_to_jiffies(2000)
+
+struct dubhe {
+	struct serdev_device *serdev;
+	struct gnss_device *gdev;
+	struct regulator *vcc;
+	struct gpio_desc *reset;
+	struct gpio_desc *wakeup;
+
+	struct work_struct start_work;
+	struct mutex lock;		/* protects active */
+	bool active;
+	bool stopping;
+
+	/* Boot ROM requests, passed from the receive callback to start_work */
+	bool booting;
+	u8 req[DUBHE_BOOT_REQ_LEN];
+	unsigned int req_len;
+	int req_size;
+	struct completion req_done;
+
+	struct completion ready;
+	struct completion running;
+
+	bool in_frame;
+	bool escape;
+	unsigned int rx_len;
+	u32 last_msec;
+	u8 rx[DUBHE_MAX_RX];
+};
+
+/*
+ * Radio and tracking settings. The meaning of the fields is not documented;
+ * these are the values the original software sends for this receiver.
+ */
+static const struct {
+	u16 offset;
+	u32 value;
+} dubhe_config[] = {
+	{ 0x00c, 0x00010000 }, { 0x010, 0x00820017 }, { 0x014, 0x00fa009a },
+	{ 0x028, 0x3f800000 }, { 0x02c, 0x3f000000 }, { 0x040, 0x00000001 },
+	{ 0x044, 0x00000001 }, { 0x054, 0x00002710 }, { 0x058, 0x00002710 },
+	{ 0x05c, 0x00002710 }, { 0x064, 0x00000001 }, { 0x06c, 0x00000001 },
+	{ 0x070, 0x00000003 }, { 0x074, 0x00000005 }, { 0x078, 0x00000004 },
+	{ 0x07c, 0x00000005 }, { 0x080, 0x00000004 }, { 0x084, 0x00000004 },
+	{ 0x08c, 0x00000002 }, { 0x09c, 0x00000008 }, { 0x0a0, 0x00000003 },
+	{ 0x0a4, 0x00000005 }, { 0x0a8, 0x00000008 }, { 0x0ac, 0x00000018 },
+	{ 0x0b4, 0x0000001e }, { 0x0b8, 0x0000000c }, { 0x0bc, 0x00000001 },
+	{ 0x0c0, 0x00000003 }, { 0x0c4, 0x00000005 }, { 0x0c8, 0x00000004 },
+	{ 0x0cc, 0x00000005 }, { 0x0d0, 0x0000000a }, { 0x0d4, 0x00000002 },
+	{ 0x0d8, 0x00000006 }, { 0x0dc, 0x00000006 }, { 0x0f0, 0x00000008 },
+	{ 0x0f4, 0x00000016 }, { 0x0f8, 0x00000003 }, { 0x0fc, 0x00000007 },
+	{ 0x100, 0x00000009 }, { 0x134, 0x00000001 }, { 0x148, 0x00002710 },
+	{ 0x14c, 0x00002710 }, { 0x150, 0x00002710 }, { 0x158, 0x00000001 },
+	{ 0x164, 0x00000003 }, { 0x16c, 0x00000003 }, { 0x174, 0x00000003 },
+	{ 0x17c, 0x00000003 }, { 0x184, 0x00000001 }, { 0x188, 0x00000001 },
+	{ 0x18c, 0x00000005 }, { 0x194, 0x00000001 }, { 0x198, 0x00000005 },
+	{ 0x19c, 0x00000007 }, { 0x1a0, 0x00000006 }, { 0x1a4, 0x00000007 },
+	{ 0x1a8, 0x00000004 }, { 0x1ac, 0x00000004 }, { 0x1b4, 0x0000000a },
+	{ 0x1b8, 0x00000005 }, { 0x1bc, 0x00000007 }, { 0x1c0, 0x00000008 },
+	{ 0x1c4, 0x00000001 }, { 0x1c8, 0x00000004 }, { 0x1cc, 0x00000006 },
+	{ 0x1d0, 0x00000005 }, { 0x1d4, 0x00000006 }, { 0x1d8, 0x0000000a },
+	{ 0x1dc, 0xffffffff }, { 0x1e0, 0x00000006 }, { 0x1e4, 0x00000006 },
+	{ 0x1fc, 0x00000016 }, { 0x200, 0x00000004 }, { 0x204, 0x00000008 },
+	{ 0x208, 0x0000000a }, { 0x234, 0x00000003 }, { 0x23c, 0x06000102 },
+	{ 0x240, 0x0000ff00 },
+};
+
+static const char dubhe_nmea_no_fix[] =
+	"$GPGGA,,,,,,0,00,,,M,,M,,*66\r\n"
+	"$GPGSA,A,1,,,,,,,,,,,,,,,*1E\r\n"
+	"$GPRMC,,V,,,,,,,,,,N*53\r\n";
+
+static unsigned int dubhe_put_byte(u8 *buf, unsigned int n, u8 c)
+{
+	buf[n++] = c;
+	if (c == DUBHE_DLE)
+		buf[n++] = c;
+
+	return n;
+}
+
+/* The first four bytes of @msg are filled in here */
+static int dubhe_send(struct dubhe *dubhe, u16 type, u8 *msg, unsigned int len)
+{
+	unsigned int i, n = 0;
+	u16 sum = 0;
+	int ret;
+
+	u8 *buf __free(kfree) = kmalloc(2 * (len + DUBHE_TRAILER_LEN) + 3,
+					GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	put_unaligned_le16(type, msg);
+	put_unaligned_le16(len, msg + 2);
+
+	buf[n++] = DUBHE_DLE;
+	for (i = 0; i < len; i++) {
+		sum += msg[i];
+		n = dubhe_put_byte(buf, n, msg[i]);
+	}
+	n = dubhe_put_byte(buf, n, 0);
+	n = dubhe_put_byte(buf, n, sum >> 8);
+	n = dubhe_put_byte(buf, n, sum & 0xff);
+	buf[n++] = DUBHE_DLE;
+	buf[n++] = DUBHE_ETX;
+
+	ret = serdev_device_write_buf(dubhe->serdev, buf, n);
+	if (ret < 0)
+		return ret;
+
+	return ret == n ? 0 : -EIO;
+}
+
+static int dubhe_send_config(struct dubhe *dubhe)
+{
+	unsigned int i;
+
+	u8 *msg __free(kfree) = kzalloc(DUBHE_MSG_CONFIG_LEN, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+
+	for (i = 0; i < ARRAY_SIZE(dubhe_config); i++)
+		put_unaligned_le32(dubhe_config[i].value,
+				   msg + dubhe_config[i].offset);
+
+	return dubhe_send(dubhe, DUBHE_MSG_CONFIG, msg, DUBHE_MSG_CONFIG_LEN);
+}
+
+static int dubhe_send_aiding(struct dubhe *dubhe)
+{
+	u8 clock[DUBHE_MSG_CLOCK_LEN] = {};
+	u8 aiding[DUBHE_MSG_AIDING_LEN] = {};
+	int ret;
+
+	/* No time, position or orbits are known: ask for a cold start */
+	ret = dubhe_send(dubhe, DUBHE_MSG_AIDING, aiding, sizeof(aiding));
+	if (ret)
+		return ret;
+
+	put_unaligned_le16(1, clock + 10);
+
+	return dubhe_send(dubhe, DUBHE_MSG_CLOCK, clock, sizeof(clock));
+}
+
+static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg)
+{
+	u8 ack[DUBHE_MSG_MEAS_ACK_LEN] = {};
+	u32 msec = get_unaligned_le32(msg + 8);
+
+	put_unaligned_le32(msec, ack + 8);
+	dubhe_send(dubhe, DUBHE_MSG_MEAS_ACK, ack, sizeof(ack));
+
+	complete(&dubhe->running);
+
+	/* Reports are repeated several times a second */
+	if (msec - dubhe->last_msec < 900)
+		return;
+	dubhe->last_msec = msec;
+
+	gnss_insert_raw(dubhe->gdev, dubhe_nmea_no_fix,
+			sizeof(dubhe_nmea_no_fix) - 1);
+}
+
+static void dubhe_handle_msg(struct dubhe *dubhe)
+{
+	struct device *dev = &dubhe->serdev->dev;
+	const u8 *msg = dubhe->rx;
+	unsigned int i, len;
+	u8 a = 0, b = 0;
+
+	if (dubhe->rx_len < DUBHE_HDR_LEN + DUBHE_TRAILER_LEN)
+		return;
+
+	len = dubhe->rx_len - DUBHE_TRAILER_LEN;
+	for (i = 0; i <= len; i++) {
+		a += msg[i];
+		b += a;
+	}
+
+	if (a != msg[len + 1] || b != msg[len + 2] ||
+	    get_unaligned_le16(msg + 2) != len) {
+		dev_dbg(dev, "dropping corrupt message\n");
+		return;
+	}
+
+	switch (get_unaligned_le16(msg)) {
+	case DUBHE_MSG_STATUS:
+		if (len <= DUBHE_HDR_LEN)
+			break;
+		dev_dbg(dev, "status %u\n", msg[8]);
+		if (msg[8] == DUBHE_STATUS_READY)
+			complete(&dubhe->ready);
+		else if (msg[8] == DUBHE_STATUS_IDLE)
+			dubhe_send_aiding(dubhe);
+		break;
+	case DUBHE_MSG_MEAS:
+		if (len >= 48)
+			dubhe_handle_meas(dubhe, msg);
+		break;
+	}
+}
+
+static void dubhe_receive_frame(struct dubhe *dubhe, u8 c)
+{
+	if (dubhe->escape) {
+		dubhe->escape = false;
+		if (c == DUBHE_ETX) {
+			if (dubhe->in_frame)
+				dubhe_handle_msg(dubhe);
+			dubhe->in_frame = false;
+			return;
+		}
+		if (c != DUBHE_DLE) {
+			dubhe->in_frame = true;
+			dubhe->rx_len = 0;
+		}
+	} else if (c == DUBHE_DLE) {
+		dubhe->escape = true;
+		return;
+	}
+
+	if (!dubhe->in_frame)
+		return;
+
+	if (dubhe->rx_len == sizeof(dubhe->rx)) {
+		dubhe->in_frame = false;
+		return;
+	}
+	dubhe->rx[dubhe->rx_len++] = c;
+}
+
+static void dubhe_receive_boot(struct dubhe *dubhe, u8 c)
+{
+	u16 size, inv;
+
+	if (!dubhe->req_len && c != DUBHE_BOOT_REQ)
+		return;
+
+	dubhe->req[dubhe->req_len++] = c;
+	if (dubhe->req_len < DUBHE_BOOT_REQ_LEN)
+		return;
+	dubhe->req_len = 0;
+
+	size = get_unaligned_le16(dubhe->req + 1);
+	inv = get_unaligned_le16(dubhe->req + 3);
+	dubhe->req_size = (size ^ inv) == 0xffff ? size : -EBADMSG;
+	complete(&dubhe->req_done);
+}
+
+static size_t dubhe_receive_buf(struct serdev_device *serdev, const u8 *buf,
+				size_t count)
+{
+	struct dubhe *dubhe = serdev_device_get_drvdata(serdev);
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		if (READ_ONCE(dubhe->booting))
+			dubhe_receive_boot(dubhe, buf[i]);
+		else
+			dubhe_receive_frame(dubhe, buf[i]);
+	}
+
+	return count;
+}
+
+static const struct serdev_device_ops dubhe_serdev_ops = {
+	.receive_buf	= dubhe_receive_buf,
+	.write_wakeup	= serdev_device_write_wakeup,
+};
+
+static int dubhe_boot_write(struct dubhe *dubhe, const u8 *buf, size_t len)
+{
+	ssize_t ret;
+
+	ret = serdev_device_write(dubhe->serdev, buf, len, DUBHE_TIMEOUT);
+	if (ret < 0)
+		return ret;
+
+	return ret == len ? 0 : -ETIMEDOUT;
+}
+
+static int dubhe_load_firmware(struct dubhe *dubhe, const u8 *data, size_t len)
+{
+	const u8 ack = DUBHE_BOOT_ACK, nak = DUBHE_BOOT_NAK;
+	size_t pos = 0, last = 0;
+	int size, ret;
+
+	for (;;) {
+		if (!wait_for_completion_timeout(&dubhe->req_done,
+						 DUBHE_TIMEOUT))
+			return -ETIMEDOUT;
+		if (READ_ONCE(dubhe->stopping))
+			return -ECANCELED;
+
+		size = dubhe->req_size;
+		if (size < 0) {
+			ret = dubhe_boot_write(dubhe, &nak, 1);
+			if (ret)
+				return ret;
+			continue;
+		}
+
+		if (!size)
+			break;
+
+		/* An odd length, one more than last time, asks for a resend */
+		if (last && size == last + 1) {
+			size = last;
+			pos -= last;
+		}
+		if (size > len - pos)
+			return -EINVAL;
+
+		ret = dubhe_boot_write(dubhe, &ack, 1);
+		if (ret)
+			return ret;
+		ret = dubhe_boot_write(dubhe, data + pos, size);
+		if (ret)
+			return ret;
+
+		pos += size;
+		last = size;
+	}
+
+	if (pos != len)
+		return -EINVAL;
+
+	/*
+	 * The firmware reports at the high speed almost at once, so there is
+	 * only time to let the acknowledgment out before switching.
+	 */
+	WRITE_ONCE(dubhe->booting, false);
+	ret = serdev_device_write_buf(dubhe->serdev, &ack, 1);
+	if (ret != 1)
+		return ret < 0 ? ret : -EIO;
+	usleep_range(100, 150);
+	serdev_device_set_baudrate(dubhe->serdev, DUBHE_RUN_BAUD);
+
+	return 0;
+}
+
+static int dubhe_start(struct dubhe *dubhe, const u8 *data, size_t len)
+{
+	int ret;
+
+	gpiod_set_value_cansleep(dubhe->reset, 1);
+	usleep_range(2000, 3000);
+
+	serdev_device_set_baudrate(dubhe->serdev, DUBHE_BOOT_BAUD);
+	dubhe->req_len = 0;
+	dubhe->in_frame = false;
+	dubhe->escape = false;
+	reinit_completion(&dubhe->req_done);
+	reinit_completion(&dubhe->ready);
+	reinit_completion(&dubhe->running);
+	WRITE_ONCE(dubhe->booting, true);
+
+	gpiod_set_value_cansleep(dubhe->wakeup, 1);
+	usleep_range(1000, 2000);
+	gpiod_set_value_cansleep(dubhe->wakeup, 0);
+	gpiod_set_value_cansleep(dubhe->reset, 0);
+
+	ret = dubhe_load_firmware(dubhe, data, len);
+	if (ret)
+		return ret;
+
+	/* The ready message is sent once and may be lost: configure anyway */
+	wait_for_completion_timeout(&dubhe->ready, msecs_to_jiffies(200));
+	if (READ_ONCE(dubhe->stopping))
+		return -ECANCELED;
+
+	ret = dubhe_send_config(dubhe);
+	if (ret)
+		return ret;
+
+	if (!wait_for_completion_timeout(&dubhe->running, DUBHE_TIMEOUT))
+		return -ETIMEDOUT;
+
+	return READ_ONCE(dubhe->stopping) ? -ECANCELED : 0;
+}
+
+static void dubhe_start_work(struct work_struct *work)
+{
+	struct dubhe *dubhe = container_of(work, struct dubhe, start_work);
+	struct device *dev = &dubhe->serdev->dev;
+	const struct firmware *fw;
+	u32 skip, len;
+	int i, ret;
+
+	ret = request_firmware(&fw, DUBHE_FIRMWARE, dev);
+	if (ret) {
+		dev_err(dev, "failed to load " DUBHE_FIRMWARE ": %d\n", ret);
+		return;
+	}
+
+	ret = -EINVAL;
+	if (fw->size < DUBHE_FW_HDR_LEN ||
+	    memcmp(fw->data, DUBHE_FW_MAGIC, sizeof(DUBHE_FW_MAGIC)))
+		goto out;
+
+	/* The first part of the file is not needed for a normal start */
+	skip = get_unaligned_le32(fw->data + 16);
+	len = get_unaligned_le32(fw->data + 20);
+	if (skip > fw->size - DUBHE_FW_HDR_LEN ||
+	    len > fw->size - DUBHE_FW_HDR_LEN - skip)
+		goto out;
+
+	for (i = 0; i < DUBHE_START_TRIES; i++) {
+		ret = dubhe_start(dubhe, fw->data + DUBHE_FW_HDR_LEN + skip,
+				  len);
+		if (!ret || ret == -ECANCELED)
+			break;
+		dev_dbg(dev, "start attempt %d failed: %d\n", i + 1, ret);
+	}
+
+out:
+	if (ret && ret != -ECANCELED)
+		dev_err(dev, "failed to start receiver: %d\n", ret);
+	else if (!ret)
+		dev_dbg(dev, "receiver running\n");
+	release_firmware(fw);
+}
+
+static int dubhe_power_on(struct dubhe *dubhe)
+{
+	int ret;
+
+	ret = regulator_enable(dubhe->vcc);
+	if (ret)
+		return ret;
+	msleep(20);
+
+	ret = serdev_device_open(dubhe->serdev);
+	if (ret) {
+		regulator_disable(dubhe->vcc);
+		return ret;
+	}
+	serdev_device_set_flow_control(dubhe->serdev, false);
+
+	WRITE_ONCE(dubhe->stopping, false);
+	dubhe->last_msec = 0;
+
+	/* Loading the firmware takes over ten seconds */
+	schedule_work(&dubhe->start_work);
+
+	return 0;
+}
+
+static void dubhe_power_off(struct dubhe *dubhe)
+{
+	WRITE_ONCE(dubhe->stopping, true);
+	complete(&dubhe->req_done);
+	complete(&dubhe->ready);
+	complete(&dubhe->running);
+	cancel_work_sync(&dubhe->start_work);
+
+	serdev_device_close(dubhe->serdev);
+	gpiod_set_value_cansleep(dubhe->reset, 1);
+	regulator_disable(dubhe->vcc);
+}
+
+static int dubhe_open(struct gnss_device *gdev)
+{
+	struct dubhe *dubhe = gnss_get_drvdata(gdev);
+	int ret;
+
+	guard(mutex)(&dubhe->lock);
+
+	ret = dubhe_power_on(dubhe);
+	if (!ret)
+		dubhe->active = true;
+
+	return ret;
+}
+
+static void dubhe_close(struct gnss_device *gdev)
+{
+	struct dubhe *dubhe = gnss_get_drvdata(gdev);
+
+	guard(mutex)(&dubhe->lock);
+
+	if (dubhe->active)
+		dubhe_power_off(dubhe);
+	dubhe->active = false;
+}
+
+static const struct gnss_operations dubhe_gnss_ops = {
+	.open	= dubhe_open,
+	.close	= dubhe_close,
+};
+
+static int dubhe_probe(struct serdev_device *serdev)
+{
+	struct device *dev = &serdev->dev;
+	struct gnss_device *gdev;
+	struct dubhe *dubhe;
+	int ret;
+
+	dubhe = devm_kzalloc(dev, sizeof(*dubhe), GFP_KERNEL);
+	if (!dubhe)
+		return -ENOMEM;
+
+	dubhe->serdev = serdev;
+	INIT_WORK(&dubhe->start_work, dubhe_start_work);
+	init_completion(&dubhe->req_done);
+	init_completion(&dubhe->ready);
+	init_completion(&dubhe->running);
+	ret = devm_mutex_init(dev, &dubhe->lock);
+	if (ret)
+		return ret;
+
+	dubhe->vcc = devm_regulator_get(dev, "vcc");
+	if (IS_ERR(dubhe->vcc))
+		return dev_err_probe(dev, PTR_ERR(dubhe->vcc),
+				     "failed to get supply\n");
+
+	dubhe->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(dubhe->reset))
+		return dev_err_probe(dev, PTR_ERR(dubhe->reset),
+				     "failed to get reset GPIO\n");
+
+	dubhe->wakeup = devm_gpiod_get(dev, "wakeup", GPIOD_OUT_LOW);
+	if (IS_ERR(dubhe->wakeup))
+		return dev_err_probe(dev, PTR_ERR(dubhe->wakeup),
+				     "failed to get wakeup GPIO\n");
+
+	serdev_device_set_drvdata(serdev, dubhe);
+	serdev_device_set_client_ops(serdev, &dubhe_serdev_ops);
+
+	gdev = gnss_allocate_device(dev);
+	if (!gdev)
+		return -ENOMEM;
+
+	gdev->type = GNSS_TYPE_NMEA;
+	gdev->ops = &dubhe_gnss_ops;
+	gnss_set_drvdata(gdev, dubhe);
+	dubhe->gdev = gdev;
+
+	ret = gnss_register_device(gdev);
+	if (ret)
+		gnss_put_device(gdev);
+
+	return ret;
+}
+
+static void dubhe_remove(struct serdev_device *serdev)
+{
+	struct dubhe *dubhe = serdev_device_get_drvdata(serdev);
+
+	gnss_deregister_device(dubhe->gdev);
+	gnss_put_device(dubhe->gdev);
+}
+
+static int dubhe_suspend(struct device *dev)
+{
+	struct dubhe *dubhe = dev_get_drvdata(dev);
+
+	guard(mutex)(&dubhe->lock);
+
+	if (dubhe->active)
+		dubhe_power_off(dubhe);
+
+	return 0;
+}
+
+static int dubhe_resume(struct device *dev)
+{
+	struct dubhe *dubhe = dev_get_drvdata(dev);
+	int ret = 0;
+
+	guard(mutex)(&dubhe->lock);
+
+	if (dubhe->active) {
+		ret = dubhe_power_on(dubhe);
+		if (ret)
+			dubhe->active = false;
+	}
+
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dubhe_pm_ops, dubhe_suspend, dubhe_resume);
+
+static const struct of_device_id dubhe_of_match[] = {
+	{ .compatible = "marvell,dubhe-gnss" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, dubhe_of_match);
+
+static struct serdev_device_driver dubhe_driver = {
+	.driver	= {
+		.name		= "gnss-dubhe",
+		.of_match_table	= dubhe_of_match,
+		.pm		= pm_sleep_ptr(&dubhe_pm_ops),
+	},
+	.probe	= dubhe_probe,
+	.remove	= dubhe_remove,
+};
+module_serdev_device_driver(dubhe_driver);
+
+MODULE_DESCRIPTION("Marvell Dubhe GNSS receiver driver");
+MODULE_LICENSE("GPL");
+MODULE_FIRMWARE(DUBHE_FIRMWARE);
