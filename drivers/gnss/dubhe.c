@@ -121,6 +121,7 @@ struct dubhe {
 	u32 last_msec;
 	u32 search_msec;		/* last search, or nothing missing */
 	unsigned int predictions;	/* sent since the last position */
+	bool assisted;			/* new orbits, not yet used to predict */
 	u8 rx[DUBHE_MAX_RX];
 
 	time64_t nav_time;		/* time since boot of the last update */
@@ -261,8 +262,9 @@ static void dubhe_predict(struct dubhe *dubhe, u32 msec, s64 now)
 	if (!msg)
 		return;
 
-	num = dubhe_nav_predict(&dubhe->nav, msec, now, dubhe->predictions,
-				msg);
+	scoped_guard(mutex, &dubhe->nav_lock)
+		num = dubhe_nav_predict(&dubhe->nav, msec, now,
+					dubhe->predictions, msg);
 	if (!num)
 		return;
 	dubhe->predictions++;
@@ -345,8 +347,12 @@ static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
 	/* Reports are repeated several times a second */
 	if (msec - dubhe->last_msec < 900)
 		return;
-	if (!dubhe->last_msec)
+	if (xchg(&dubhe->assisted, false) && !dubhe->nav.fix.valid) {
+		dubhe->predictions = 0;
 		dubhe_predict(dubhe, msec, now);
+	} else if (!dubhe->last_msec) {
+		dubhe_predict(dubhe, msec, now);
+	}
 	dubhe->last_msec = msec;
 
 	scoped_guard(mutex, &dubhe->nav_lock) {
@@ -703,8 +709,9 @@ static struct dubhe *kobj_to_dubhe(struct kobject *kobj)
 }
 
 /*
- * User space can keep these data over a reboot, for a faster start. They are
- * for the same kernel only; anything else is rejected.
+ * User space can keep these data over a reboot, or make them from downloaded
+ * orbits, for a faster start. The layout is part of the ABI, see
+ * Documentation/ABI/testing/sysfs-class-gnss-dubhe.
  */
 static ssize_t navigation_data_read(struct file *file, struct kobject *kobj,
 				    const struct bin_attribute *attr,
@@ -746,10 +753,15 @@ static ssize_t navigation_data_write(struct file *file, struct kobject *kobj,
 		return -ENOMEM;
 
 	guard(mutex)(&dubhe->lock);
-	if (dubhe->active)
-		return -EBUSY;
-
 	guard(mutex)(&dubhe->nav_lock);
+	if (dubhe->active) {
+		if (!dubhe_nav_assist(&dubhe->nav, now,
+				      ktime_to_ms(ktime_get_real()), saved))
+			return -EINVAL;
+		WRITE_ONCE(dubhe->assisted, true);
+		return count;
+	}
+
 	if (!dubhe_nav_restore(&dubhe->nav, now, ktime_to_ms(ktime_get_real()),
 			       saved))
 		return -EINVAL;

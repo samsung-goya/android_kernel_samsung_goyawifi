@@ -42,6 +42,11 @@
 /* How long the last position tells which millisecond a signal belongs to */
 #define GPS_REF_MAX_AGE_MS	(4 * 3600 * 1000)
 #define GPS_SAVED_MAX_AGE_MS	(24 * 3600 * 1000)
+
+/* Limits for orbits from user space: 0.03, and 5000 and 5300 square root metres */
+#define GPS_MAX_ECC		257698037
+#define GPS_MIN_SQRTA		(5000U << 19)
+#define GPS_MAX_SQRTA		(5300U << 19)
 #define GPS_PAGE_IONO_UTC	56
 
 #define GLO_DAY_MS		86400000
@@ -961,7 +966,7 @@ static u32 saved_crc(const struct dubhe_saved *saved)
 {
 	size_t start = offsetofend(struct dubhe_saved, crc);
 
-	return crc32_le(~0, (const u8 *)saved + start, sizeof(*saved) - start);
+	return ~crc32_le(~0, (const u8 *)saved + start, sizeof(*saved) - start);
 }
 
 /**
@@ -994,6 +999,75 @@ bool dubhe_nav_save(const struct dubhe_nav *nav, s64 now, s64 real,
 	return true;
 }
 
+static bool newer_orbit(const struct dubhe_eph *a, const struct dubhe_eph *b)
+{
+	s32 diff = (a->toe - b->toe) * 16;
+
+	/* The reference times are in the week, which may just have ended */
+	if (diff > GPS_WEEK_SECONDS / 2)
+		diff -= GPS_WEEK_SECONDS;
+	else if (diff < -GPS_WEEK_SECONDS / 2)
+		diff += GPS_WEEK_SECONDS;
+
+	return diff > 0;
+}
+
+static bool fits(s32 val, unsigned int bits)
+{
+	return val >= -(1 << (bits - 1)) && val < 1 << (bits - 1);
+}
+
+/*
+ * User space may have made this orbit: only take what a satellite can send, and
+ * what is close to a GPS orbit, as the calculations rely on it.
+ */
+static void take_orbit(struct dubhe_eph *eph, const struct dubhe_eph *new)
+{
+	if (*(const u8 *)&new->valid != 1 ||
+	    new->toe < 0 || new->toe >= GPS_WEEK_SECONDS / 16 ||
+	    new->toc < 0 || new->toc >= GPS_WEEK_SECONDS / 16 ||
+	    new->ecc > GPS_MAX_ECC ||
+	    new->sqrta < GPS_MIN_SQRTA || new->sqrta > GPS_MAX_SQRTA ||
+	    !fits(new->tgd, 8) || !fits(new->af2, 8) || !fits(new->af1, 16) ||
+	    !fits(new->af0, 22) || !fits(new->crs, 16) || !fits(new->dn, 16) ||
+	    !fits(new->cuc, 16) || !fits(new->cus, 16) || !fits(new->cic, 16) ||
+	    !fits(new->cis, 16) || !fits(new->crc, 16) || !fits(new->omd, 24) ||
+	    !fits(new->idot, 14))
+		return;
+
+	if (!eph->valid || newer_orbit(new, eph))
+		*eph = *new;
+}
+
+static bool saved_usable(const struct dubhe_saved *saved, s64 real)
+{
+	return saved->magic == DUBHE_SAVED_MAGIC &&
+	       saved->crc == saved_crc(saved) &&
+	       *(const u8 *)&saved->iono.valid <= 1 &&
+	       saved->ref_real <= real &&
+	       saved->ref_real >= real - GPS_SAVED_MAX_AGE_MS &&
+	       saved->ref_tow_ms >= 0 && saved->ref_tow_ms < DUBHE_MS_PER_WEEK;
+}
+
+static bool restore_position(struct dubhe_nav *nav, s64 now, s64 real,
+			     const struct dubhe_saved *saved)
+{
+	bool ok;
+
+	kernel_fpu_begin();
+	ok = dubhe_pvt_restore(&nav->pvt, saved->pos, saved->drift);
+	kernel_fpu_end();
+	if (!ok)
+		return false;
+
+	nav->ref_now = now - (real - saved->ref_real);
+	nav->ref_tow_ms = saved->ref_tow_ms;
+	nav->ref_rough = true;
+	nav->have_ref = true;
+
+	return true;
+}
+
 /**
  * dubhe_nav_restore - start with what was known before a reboot
  * @nav: navigation state, which is initialized
@@ -1006,31 +1080,60 @@ bool dubhe_nav_save(const struct dubhe_nav *nav, s64 now, s64 real,
 bool dubhe_nav_restore(struct dubhe_nav *nav, s64 now, s64 real,
 		       const struct dubhe_saved *saved)
 {
-	bool ok;
+	unsigned int i;
 
-	if (saved->magic != DUBHE_SAVED_MAGIC || saved->crc != saved_crc(saved))
-		return false;
-	if (saved->ref_real > real ||
-	    saved->ref_real < real - GPS_SAVED_MAX_AGE_MS ||
-	    saved->ref_tow_ms < 0 || saved->ref_tow_ms >= DUBHE_MS_PER_WEEK)
+	if (!saved_usable(saved, real))
 		return false;
 
 	dubhe_nav_init(nav);
-	kernel_fpu_begin();
-	ok = dubhe_pvt_restore(&nav->pvt, saved->pos, saved->drift);
-	kernel_fpu_end();
-	if (!ok)
+	if (!restore_position(nav, now, real, saved))
 		return false;
 
-	nav->ref_now = now - (real - saved->ref_real);
-	nav->ref_tow_ms = saved->ref_tow_ms;
-	nav->ref_rough = true;
-	nav->have_ref = true;
 	nav->week_bit = saved->week_bit;
 	nav->week = saved->week;
 	nav->leap_seconds = saved->leap_seconds;
 	nav->iono = saved->iono;
-	memcpy(nav->eph, saved->eph, sizeof(nav->eph));
+	for (i = 0; i < DUBHE_NUM_SV; i++)
+		take_orbit(&nav->eph[i], &saved->eph[i]);
+
+	return true;
+}
+
+/**
+ * dubhe_nav_assist - add newer data while the receiver is running
+ * @nav: navigation state
+ * @now: as for dubhe_nav_update()
+ * @real: as for dubhe_nav_save()
+ * @saved: as for dubhe_nav_restore()
+ *
+ * Only takes what is newer than what is known already, and leaves the position
+ * alone while there is one.
+ *
+ * Return: false if the data are damaged or too old
+ */
+bool dubhe_nav_assist(struct dubhe_nav *nav, s64 now, s64 real,
+		      const struct dubhe_saved *saved)
+{
+	unsigned int i;
+
+	if (!saved_usable(saved, real))
+		return false;
+
+	if (!nav->pvt.tracking &&
+	    (!nav->have_ref || now - (real - saved->ref_real) > nav->ref_now) &&
+	    !restore_position(nav, now, real, saved))
+		return false;
+
+	if (!nav->week) {
+		nav->week = saved->week;
+		nav->week_bit = saved->week_bit;
+		nav->leap_seconds = saved->leap_seconds;
+	}
+	if (!nav->iono.valid)
+		nav->iono = saved->iono;
+
+	for (i = 0; i < DUBHE_NUM_SV; i++)
+		take_orbit(&nav->eph[i], &saved->eph[i]);
 
 	return true;
 }

@@ -4,18 +4,61 @@ KernelVersion:	7.3
 Contact:	linux-kernel@vger.kernel.org
 Description:
 		(RW) The satellite orbits, position and time that the Marvell
-		Dubhe driver knows, as binary data. Writing back what was read
-		before a reboot makes the first position come faster. It helps
-		for up to 24 hours.
-
-		The time in between is taken from the system clock, which has to
-		keep running while the device is off. It does not need to show
-		the right time.
+		Dubhe driver knows, as binary data. They make the first
+		position come faster, if they are written back after a reboot,
+		or made from downloaded orbits (assisted GPS).
 
 		Reading fails with ENODATA if there was no position yet, so do
-		not overwrite an older file before that has worked. Writing has
-		to be done in one piece, while the GNSS device is closed. It
-		fails with EBUSY if it is open, and with EINVAL if the data are
-		damaged, too old or from a kernel with another layout.
+		not overwrite an older file before that has worked.
+
+		Writing has to be done in one piece. While the GNSS device is
+		closed, this replaces everything the driver knows. While it is
+		open, only newer orbits are taken, and the position and time if
+		they are newer and there is no position at the moment. Writing
+		fails with EINVAL if the data are damaged, or if the position
+		is from more than 24 hours ago or from the future. Orbits
+		with impossible values are left out.
+
+		The time that has passed is taken from the system clock, which
+		has to keep running while the device is off. It does not need to
+		show the right time.
+
+		The layout, in the byte order of the CPU:
+
+		======  ====  ==================================================
+		offset  type  content
+		======  ====  ==================================================
+		0       u32   0x31424844
+		4       u32   CRC-32 of everything after this, as in zlib
+		8       s64   system clock (CLOCK_REALTIME) at the position, ms
+		16      s32   GPS time in the week at the position, ms
+		20      u32   the same in units of 20 ms, when the week was
+		              received
+		24      u16   GPS week, counted from 1980
+		26      s8    leap seconds between GPS time and UTC
+		27      u8    reserved (5 bytes)
+		32      f64   position, WGS 84 X, Y and Z in metres
+		56      f64   drift of the receiver clock in m/s, 0 if unknown
+		64      u8    1 if the next two are valid
+		65      s8    ionosphere, alpha 0 to 3
+		69      s8    ionosphere, beta 0 to 3
+		73      u8    reserved (7 bytes)
+		80            32 orbits of 92 bytes, for GPS satellites 1 to 32
+		======  ====  ==================================================
+
+		Each orbit has the values of IS-GPS-200, as transmitted:
+
+		======  ====  ==================================================
+		offset  type  content
+		======  ====  ==================================================
+		0       u8    1 if this orbit is valid
+		1       u8    IODE
+		2       u8    health
+		4       u16   GPS week
+		8       s32   TGD, toc, af2, af1, af0, Crs, delta n, M0, Cuc,
+		              Cus, toe
+		52      u32   e, square root of A
+		60      s32   Cic, OMEGA0, Cis, i0, Crc, omega, OMEGADOT, IDOT
+		======  ====  ==================================================
 
 		The data contain the last position, so only root has access.

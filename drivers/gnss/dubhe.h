@@ -201,6 +201,8 @@ bool dubhe_nav_save(const struct dubhe_nav *nav, s64 now, s64 real,
 		    struct dubhe_saved *saved);
 bool dubhe_nav_restore(struct dubhe_nav *nav, s64 now, s64 real,
 		       const struct dubhe_saved *saved);
+bool dubhe_nav_assist(struct dubhe_nav *nav, s64 now, s64 real,
+		      const struct dubhe_saved *saved);
 
 /* Floating point: only call these between kernel_fpu_begin() and _end() */
 unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt, bool pos_ok,
