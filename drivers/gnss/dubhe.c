@@ -107,6 +107,10 @@
  */
 #define DUBHE_SLEEP_TIME	(10 * 60 * HZ)
 
+/* There is a report every second. Without any for this long, start again. */
+#define DUBHE_SILENT_TIME	(10 * HZ)
+#define DUBHE_RETRY_TIME	(60 * HZ)
+
 struct dubhe {
 	struct serdev_device *serdev;
 	struct gnss_device *gdev;
@@ -114,7 +118,7 @@ struct dubhe {
 	struct gpio_desc *reset;
 	struct gpio_desc *wakeup;
 
-	struct work_struct start_work;
+	struct delayed_work start_work;	/* put off by each report */
 	struct delayed_work sleep_work;	/* turns the power off after a while */
 	struct mutex lock;		/* protects active and asleep */
 	bool active;
@@ -400,6 +404,8 @@ static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
 		dubhe_predict(dubhe, msec, now);
 	}
 	dubhe->last_msec = msec;
+	mod_delayed_work(system_percpu_wq, &dubhe->start_work,
+			 DUBHE_SILENT_TIME);
 
 	scoped_guard(mutex, &dubhe->nav_lock) {
 		nmea_len = dubhe_nav_update(&dubhe->nav, msg, len, now);
@@ -682,19 +688,48 @@ static int dubhe_start(struct dubhe *dubhe, const u8 *data, size_t len)
 	return dubhe_run(dubhe);
 }
 
+/* The receiver starts from nothing, but the driver knows more */
+static void dubhe_reset_state(struct dubhe *dubhe)
+{
+	scoped_guard(mutex, &dubhe->nav_lock) {
+		if (ktime_get_boottime_seconds() - dubhe->nav_time >
+		    DUBHE_NAV_MAX_AGE)
+			dubhe_nav_init(&dubhe->nav);
+		else
+			dubhe_nav_restart(&dubhe->nav);
+	}
+
+	dubhe->last_msec = 0;
+	dubhe->search_msec = 0;
+	dubhe->sbas_msec = 0;
+	dubhe->predictions = 0;
+}
+
 static void dubhe_start_work(struct work_struct *work)
 {
-	struct dubhe *dubhe = container_of(work, struct dubhe, start_work);
+	struct dubhe *dubhe = container_of(to_delayed_work(work), struct dubhe,
+					   start_work);
 	struct device *dev = &dubhe->serdev->dev;
 	const struct firmware *fw;
 	u32 skip, len;
 	int i, ret;
+
+	if (dubhe->started) {
+		dev_warn(dev, "receiver stopped responding, restarting\n");
+		dubhe->started = false;
+		gpiod_set_value_cansleep(dubhe->reset, 1);
+		/* Let what was received before arrive */
+		msleep(20);
+		dubhe_reset_state(dubhe);
+	}
 
 	if (dubhe->asleep) {
 		dubhe->asleep = false;
 		ret = dubhe_wake(dubhe);
 		if (!ret) {
 			dubhe->started = true;
+			schedule_delayed_work(&dubhe->start_work,
+					      DUBHE_SILENT_TIME);
 			dev_dbg(dev, "receiver woke up\n");
 		}
 		if (!ret || ret == -ECANCELED)
@@ -727,6 +762,12 @@ static void dubhe_start_work(struct work_struct *work)
 			break;
 		dev_dbg(dev, "start attempt %d failed: %d\n", i + 1, ret);
 	}
+
+	if (ret)
+		gpiod_set_value_cansleep(dubhe->reset, 1);
+	/* When closing, the work is disabled and this does nothing */
+	schedule_delayed_work(&dubhe->start_work,
+			      ret ? DUBHE_RETRY_TIME : DUBHE_SILENT_TIME);
 
 out:
 	if (ret && ret != -ECANCELED)
@@ -770,24 +811,13 @@ static int dubhe_begin(struct dubhe *dubhe)
 		msleep(20);
 	}
 
-	scoped_guard(mutex, &dubhe->nav_lock) {
-		if (ktime_get_boottime_seconds() - dubhe->nav_time >
-		    DUBHE_NAV_MAX_AGE)
-			dubhe_nav_init(&dubhe->nav);
-		else
-			dubhe_nav_restart(&dubhe->nav);
-	}
-
+	dubhe_reset_state(dubhe);
 	WRITE_ONCE(dubhe->stopping, false);
 	WRITE_ONCE(dubhe->booting, false);
 	reinit_completion(&dubhe->awake);
 	dubhe->started = false;
 	dubhe->in_frame = false;
 	dubhe->escape = false;
-	dubhe->last_msec = 0;
-	dubhe->search_msec = 0;
-	dubhe->sbas_msec = 0;
-	dubhe->predictions = 0;
 
 	ret = serdev_device_open(dubhe->serdev);
 	if (ret) {
@@ -798,7 +828,8 @@ static int dubhe_begin(struct dubhe *dubhe)
 	serdev_device_set_baudrate(dubhe->serdev, DUBHE_RUN_BAUD);
 
 	/* Loading the firmware takes over ten seconds */
-	schedule_work(&dubhe->start_work);
+	enable_delayed_work(&dubhe->start_work);
+	schedule_delayed_work(&dubhe->start_work, 0);
 
 	return 0;
 }
@@ -810,7 +841,7 @@ static void dubhe_end(struct dubhe *dubhe, bool may_sleep)
 	complete(&dubhe->ready);
 	complete(&dubhe->running);
 	complete(&dubhe->awake);
-	cancel_work_sync(&dubhe->start_work);
+	disable_delayed_work_sync(&dubhe->start_work);
 
 	dubhe->asleep = may_sleep && dubhe->started && !dubhe_sleep(dubhe);
 	serdev_device_close(dubhe->serdev);
@@ -951,7 +982,8 @@ static int dubhe_probe(struct serdev_device *serdev)
 
 	dubhe->serdev = serdev;
 	dubhe_nav_init(&dubhe->nav);
-	INIT_WORK(&dubhe->start_work, dubhe_start_work);
+	INIT_DELAYED_WORK(&dubhe->start_work, dubhe_start_work);
+	disable_delayed_work(&dubhe->start_work);	/* until it is opened */
 	INIT_DELAYED_WORK(&dubhe->sleep_work, dubhe_sleep_work);
 	init_completion(&dubhe->req_done);
 	init_completion(&dubhe->ready);
