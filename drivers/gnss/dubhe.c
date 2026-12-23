@@ -16,12 +16,14 @@
 #include <linux/fpu.h>
 #include <linux/gnss.h>
 #include <linux/gpio/consumer.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
 #include <linux/timekeeping.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -82,8 +84,8 @@
 #define DUBHE_STATUS_IDLE	1
 #define DUBHE_STATUS_RUNNING	2
 
-/* How long orbits and the time of the week are good for, in seconds */
-#define DUBHE_NAV_MAX_AGE	(4 * 3600)
+/* How long orbits, position and time are of any use, in seconds */
+#define DUBHE_NAV_MAX_AGE	(24 * 3600)
 
 /* How often to ask for a new search when satellites are missing */
 #define DUBHE_SEARCH_MS		60000
@@ -118,9 +120,11 @@ struct dubhe {
 	unsigned int rx_len;
 	u32 last_msec;
 	u32 search_msec;		/* last search, or nothing missing */
+	unsigned int predictions;	/* sent since the last position */
 	u8 rx[DUBHE_MAX_RX];
 
 	time64_t nav_time;		/* time since boot of the last update */
+	struct mutex nav_lock;		/* protects nav against sysfs access */
 	struct dubhe_nav nav;
 };
 
@@ -257,9 +261,11 @@ static void dubhe_predict(struct dubhe *dubhe, u32 msec, s64 now)
 	if (!msg)
 		return;
 
-	num = dubhe_nav_predict(&dubhe->nav, msec, now, msg);
+	num = dubhe_nav_predict(&dubhe->nav, msec, now, dubhe->predictions,
+				msg);
 	if (!num)
 		return;
+	dubhe->predictions++;
 
 	dev_dbg(&dubhe->serdev->dev, "predicted %u satellites\n", num);
 	put_unaligned_le32(DUBHE_ASSIST_PREDICT, msg + 8);
@@ -301,6 +307,9 @@ static void dubhe_check_search(struct dubhe *dubhe, const u8 *msg,
 {
 	bool fix = dubhe->nav.fix.valid;
 
+	if (fix)
+		dubhe->predictions = 0;
+
 	if (fix && dubhe_has_glonass(msg, len)) {
 		dubhe->search_msec = msec;
 		return;
@@ -340,8 +349,10 @@ static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
 		dubhe_predict(dubhe, msec, now);
 	dubhe->last_msec = msec;
 
-	nmea_len = dubhe_nav_update(&dubhe->nav, msg, len, now);
-	dubhe->nav_time = ktime_get_boottime_seconds();
+	scoped_guard(mutex, &dubhe->nav_lock) {
+		nmea_len = dubhe_nav_update(&dubhe->nav, msg, len, now);
+		dubhe->nav_time = ktime_get_boottime_seconds();
+	}
 	gnss_insert_raw(dubhe->gdev, dubhe->nav.nmea, nmea_len);
 
 	dubhe_check_search(dubhe, msg, len, msec, now);
@@ -616,10 +627,13 @@ static int dubhe_power_on(struct dubhe *dubhe)
 		return ret;
 	msleep(20);
 
-	if (ktime_get_boottime_seconds() - dubhe->nav_time > DUBHE_NAV_MAX_AGE)
-		dubhe_nav_init(&dubhe->nav);
-	else
-		dubhe_nav_restart(&dubhe->nav);
+	scoped_guard(mutex, &dubhe->nav_lock) {
+		if (ktime_get_boottime_seconds() - dubhe->nav_time >
+		    DUBHE_NAV_MAX_AGE)
+			dubhe_nav_init(&dubhe->nav);
+		else
+			dubhe_nav_restart(&dubhe->nav);
+	}
 
 	ret = serdev_device_open(dubhe->serdev);
 	if (ret) {
@@ -631,6 +645,7 @@ static int dubhe_power_on(struct dubhe *dubhe)
 	WRITE_ONCE(dubhe->stopping, false);
 	dubhe->last_msec = 0;
 	dubhe->search_msec = 0;
+	dubhe->predictions = 0;
 
 	/* Loading the firmware takes over ten seconds */
 	schedule_work(&dubhe->start_work);
@@ -681,6 +696,84 @@ static const struct gnss_operations dubhe_gnss_ops = {
 	.close	= dubhe_close,
 };
 
+static struct dubhe *kobj_to_dubhe(struct kobject *kobj)
+{
+	return gnss_get_drvdata(container_of(kobj_to_dev(kobj),
+					     struct gnss_device, dev));
+}
+
+/*
+ * User space can keep these data over a reboot, for a faster start. They are
+ * for the same kernel only; anything else is rejected.
+ */
+static ssize_t navigation_data_read(struct file *file, struct kobject *kobj,
+				    const struct bin_attribute *attr,
+				    char *buf, loff_t off, size_t count)
+{
+	struct dubhe *dubhe = kobj_to_dubhe(kobj);
+	bool ok;
+
+	struct dubhe_saved *saved __free(kfree) = kzalloc(sizeof(*saved),
+							  GFP_KERNEL);
+	if (!saved)
+		return -ENOMEM;
+
+	scoped_guard(mutex, &dubhe->nav_lock)
+		ok = dubhe_nav_save(&dubhe->nav,
+				    ktime_to_ms(ktime_get_boottime()),
+				    ktime_to_ms(ktime_get_real()), saved);
+	if (!ok)
+		return -ENODATA;
+
+	return memory_read_from_buffer(buf, count, &off, saved, sizeof(*saved));
+}
+
+static ssize_t navigation_data_write(struct file *file, struct kobject *kobj,
+				     const struct bin_attribute *attr,
+				     char *buf, loff_t off, size_t count)
+{
+	struct dubhe *dubhe = kobj_to_dubhe(kobj);
+	s64 now = ktime_to_ms(ktime_get_boottime());
+
+	/* All of it has to come at once */
+	BUILD_BUG_ON(sizeof(struct dubhe_saved) > PAGE_SIZE);
+	if (off || count != sizeof(struct dubhe_saved))
+		return -EINVAL;
+
+	struct dubhe_saved *saved __free(kfree) = kmemdup(buf, count,
+							  GFP_KERNEL);
+	if (!saved)
+		return -ENOMEM;
+
+	guard(mutex)(&dubhe->lock);
+	if (dubhe->active)
+		return -EBUSY;
+
+	guard(mutex)(&dubhe->nav_lock);
+	if (!dubhe_nav_restore(&dubhe->nav, now, ktime_to_ms(ktime_get_real()),
+			       saved))
+		return -EINVAL;
+	dubhe->nav_time = div_s64(dubhe->nav.ref_now, MSEC_PER_SEC);
+
+	return count;
+}
+
+static const BIN_ATTR_ADMIN_RW(navigation_data, sizeof(struct dubhe_saved));
+
+static const struct bin_attribute *const dubhe_bin_attrs[] = {
+	&bin_attr_navigation_data,
+	NULL
+};
+
+static const struct attribute_group dubhe_group = {
+	.bin_attrs = dubhe_bin_attrs,
+};
+
+static const struct attribute_group *dubhe_groups[] = {
+	&dubhe_group,
+	NULL
+};
+
 static int dubhe_probe(struct serdev_device *serdev)
 {
 	struct device *dev = &serdev->dev;
@@ -702,6 +795,9 @@ static int dubhe_probe(struct serdev_device *serdev)
 	init_completion(&dubhe->ready);
 	init_completion(&dubhe->running);
 	ret = devm_mutex_init(dev, &dubhe->lock);
+	if (ret)
+		return ret;
+	ret = devm_mutex_init(dev, &dubhe->nav_lock);
 	if (ret)
 		return ret;
 
@@ -729,6 +825,7 @@ static int dubhe_probe(struct serdev_device *serdev)
 
 	gdev->type = GNSS_TYPE_NMEA;
 	gdev->ops = &dubhe_gnss_ops;
+	gdev->dev.groups = dubhe_groups;
 	gnss_set_drvdata(gdev, dubhe);
 	dubhe->gdev = gdev;
 

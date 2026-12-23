@@ -61,7 +61,10 @@
 
 /* How far off a prediction can be */
 #define PREDICT_TIME_DEV	0.05	/* seconds */
+#define PREDICT_ROUGH_DEV	2.0	/* from the real-time clock */
+#define PREDICT_CLOCK_RATE	5e-5	/* how far that can drift */
 #define PREDICT_RATE_DEV	50.0	/* m/s */
+#define PREDICT_WARM_TIME	600	/* seconds until the oscillator cools */
 #define PREDICT_POS_DEV		1000.0	/* metres */
 #define PREDICT_SPEED		30.0	/* m/s while the receiver was off */
 
@@ -806,14 +809,14 @@ static double variance(u8 cn0, double up)
  * Drops the observations that this does not work for, and returns how many are
  * left.
  */
-unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt,
+unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt, bool pos_ok,
 			       struct dubhe_obs *obs, unsigned int num)
 {
 	double pos[3], clk, t, code, travel, rx = 0, bits;
 	unsigned int i, j, k, n = 0;
 	bool have_time = false;
 
-	for (j = 0; pvt->have_ref && j < 2; j++) {
+	for (j = 0; pos_ok && pvt->have_ref && j < 2; j++) {
 		/* First find the time of reception, then use it */
 		for (i = 0; i < num; i++) {
 			if (obs[i].partial != !!j || (j && !have_time) ||
@@ -1031,13 +1034,15 @@ static u64 double_bits(double x)
 
 /*
  * Predict what the receiver will see of a satellite at @tow_ms, from the
- * position and clock drift of @age seconds ago. Returns false if the satellite
- * is not in view.
+ * position and clock drift of @age seconds ago. The user may have travelled far,
+ * so allow for more and more error if that did not help, and then start over.
+ * Returns false if the satellite is not in view.
  */
 bool dubhe_pvt_predict(const struct dubhe_pvt *pvt, const struct dubhe_eph *eph,
-		       s32 tow_ms, u32 age, struct dubhe_prediction *out)
+		       s32 tow_ms, u32 age, bool rough, unsigned int attempt,
+		       struct dubhe_prediction *out)
 {
-	double t = tow_ms * 1e-3, r[3], up = 0, rate, dev;
+	double t = tow_ms * 1e-3, r[3], up = 0, rate, dev, time_dev, rate_dev;
 	double travel;
 	int i;
 
@@ -1052,14 +1057,41 @@ bool dubhe_pvt_predict(const struct dubhe_pvt *pvt, const struct dubhe_eph *eph,
 	rate = (r[2] - r[0]) / 2 + pvt->ref_drift;
 	dev = PREDICT_POS_DEV + PREDICT_SPEED * age;
 	out->range_dev = (u32)dev;
-	out->time_dev = float_bits(PREDICT_TIME_DEV);
-	out->code_dev = float_bits(PREDICT_TIME_DEV + dev / LIGHT_SPEED);
+	time_dev = PREDICT_TIME_DEV;
+	if (rough)
+		time_dev = PREDICT_ROUGH_DEV + PREDICT_CLOCK_RATE * age;
+	out->time_dev = float_bits(time_dev);
+	out->code_dev = float_bits(time_dev + dev / LIGHT_SPEED);
 	out->doppler = float_bits(-rate / L1_WAVELENGTH);
 	out->doppler_rate = float_bits((2 * r[1] - r[0] - r[2]) /
 				       L1_WAVELENGTH);
-	out->rate_dev = float_bits(PREDICT_RATE_DEV);
+	rate_dev = PREDICT_RATE_DEV * (1 << attempt % 5);
+	if (age > PREDICT_WARM_TIME)
+		rate_dev *= 2;
+	out->rate_dev = float_bits(rate_dev);
 	out->rx_time = double_bits(t);
 	out->tx_time = double_bits(t - r[1] / LIGHT_SPEED);
 
 	return true;
+}
+
+/* Take over position and clock drift from before a reboot, if they make sense */
+bool dubhe_pvt_restore(struct dubhe_pvt *pvt, const u64 *pos, u64 drift)
+{
+	union { u64 w; double d; } u;
+	double r2;
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		u.w = pos[i];
+		pvt->ref_pos[i] = u.d;
+	}
+	u.w = drift;
+	pvt->ref_drift = u.d;
+
+	r2 = m_dot(pvt->ref_pos, pvt->ref_pos);
+	pvt->have_ref = r2 > 6.3e6 * 6.3e6 && r2 < 6.5e6 * 6.5e6 &&
+			m_abs(pvt->ref_drift) < 1e4;
+
+	return pvt->have_ref;
 }

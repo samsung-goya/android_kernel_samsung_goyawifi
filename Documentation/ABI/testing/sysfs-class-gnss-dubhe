@@ -1,0 +1,21 @@
+What:		/sys/class/gnss/gnss<N>/navigation_data
+Date:		December 2026
+KernelVersion:	7.3
+Contact:	linux-kernel@vger.kernel.org
+Description:
+		(RW) The satellite orbits, position and time that the Marvell
+		Dubhe driver knows, as binary data. Writing back what was read
+		before a reboot makes the first position come faster. It helps
+		for up to 24 hours.
+
+		The time in between is taken from the system clock, which has to
+		keep running while the device is off. It does not need to show
+		the right time.
+
+		Reading fails with ENODATA if there was no position yet, so do
+		not overwrite an older file before that has worked. Writing has
+		to be done in one piece, while the GNSS device is closed. It
+		fails with EBUSY if it is open, and with EINVAL if the data are
+		damaged, too old or from a kernel with another layout.
+
+		The data contain the last position, so only root has access.

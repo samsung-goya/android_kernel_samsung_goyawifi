@@ -8,6 +8,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/crc32.h>
 #include <linux/fpu.h>
 #include <linux/kernel.h>
 #include <linux/log2.h>
@@ -33,7 +34,14 @@
 /* Times are 6 s apart, and bits arrive up to a second late, in ms */
 #define GPS_TIME_TOLERANCE	2500
 #define GPS_PREAMBLE		0x8b
+/* Something is wrong with the host clock if it is off by more, in ms */
+#define GPS_TIME_MAX_ERROR	60000
 #define GPS_EPH_MAX_AGE		(4 * 3600)
+/* Older orbits still give the Doppler shift to within 1 Hz */
+#define GPS_PREDICT_MAX_AGE	(28 * 3600)
+/* How long the last position tells which millisecond a signal belongs to */
+#define GPS_REF_MAX_AGE_MS	(4 * 3600 * 1000)
+#define GPS_SAVED_MAX_AGE_MS	(24 * 3600 * 1000)
 #define GPS_PAGE_IONO_UTC	56
 
 #define GLO_DAY_MS		86400000
@@ -204,6 +212,29 @@ static void decode_iono_utc(struct dubhe_nav *nav, const u32 *w)
 	nav->leap_seconds = sfield(w, 9, 1, 8);
 }
 
+/* The time in the week according to the host clock, if there was a fix before */
+static s32 host_time(const struct dubhe_nav *nav, s64 now)
+{
+	s32 time;
+
+	div_s64_rem(now - nav->ref_now + nav->ref_tow_ms, DUBHE_MS_PER_WEEK,
+		    &time);
+
+	return time;
+}
+
+/* The host clock may have been set while the driver was not running */
+static void correct_host_time(struct dubhe_nav *nav, s32 error)
+{
+	if (abs(error) < GPS_TIME_TOLERANCE)
+		return;
+
+	if (abs(error) < GPS_TIME_MAX_ERROR)
+		nav->ref_now -= error;
+	else
+		nav->have_ref = false;
+}
+
 /* Time in the week when the last bit received on a channel ended */
 static s32 channel_time(const struct dubhe_channel *ch)
 {
@@ -215,18 +246,23 @@ static bool confirm_time(struct dubhe_nav *nav, unsigned int idx, s32 offset)
 {
 	struct dubhe_channel *ch = &nav->ch[idx], *other;
 	unsigned int i;
-	s32 diff, time;
-
-	if (ch->have_candidate && ch->candidate == offset)
-		return true;
+	s32 diff, error = 0;
 
 	/* After a restart, the host clock still knows the time well enough */
 	if (nav->have_ref) {
-		div_s64_rem(nav->now - nav->ref_now + nav->ref_tow_ms,
-			    DUBHE_MS_PER_WEEK, &time);
-		diff = (ch->num_bits + offset) % GPS_WEEK_BITS * 20 - time;
-		if (abs(diff) < GPS_TIME_TOLERANCE)
+		error = (ch->num_bits + offset) % GPS_WEEK_BITS * 20 -
+			host_time(nav, nav->now);
+		if (error > DUBHE_MS_PER_WEEK / 2)
+			error -= DUBHE_MS_PER_WEEK;
+		else if (error < -DUBHE_MS_PER_WEEK / 2)
+			error += DUBHE_MS_PER_WEEK;
+		if (abs(error) < GPS_TIME_TOLERANCE)
 			return true;
+	}
+
+	if (ch->have_candidate && ch->candidate == offset) {
+		correct_host_time(nav, error);
+		return true;
 	}
 
 	for (i = 0; i < DUBHE_NUM_SV; i++) {
@@ -539,7 +575,8 @@ static void add_obs(struct dubhe_nav *nav, unsigned int idx, const u8 *rec,
 		return;
 
 	/* Any other satellite will do for this rough check */
-	time = ch->have_tow ? channel_time(ch) : nav->fix.tow_ms;
+	time = ch->have_tow ? channel_time(ch) :
+	       nav->have_ref ? host_time(nav, nav->now) : nav->fix.tow_ms;
 	age = abs(time / 1000 - eph->toe * 16);
 	if (min(age, GPS_WEEK_SECONDS - age) > GPS_EPH_MAX_AGE)
 		return;
@@ -818,7 +855,9 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
 		gps[num_gps++].cn0 = min(get_unaligned_le16(rec + 12) / 10, 99);
 	}
 	kernel_fpu_begin();
-	nav->num_obs = dubhe_pvt_resolve(&nav->pvt, nav->obs, nav->num_obs);
+	nav->num_obs = dubhe_pvt_resolve(&nav->pvt, nav->have_ref &&
+					 now - nav->ref_now < GPS_REF_MAX_AGE_MS,
+					 nav->obs, nav->num_obs);
 	kernel_fpu_end();
 	unwrap_times(nav);
 
@@ -851,6 +890,7 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
 		nav->ref_tow_ms = nav->fix.tow_ms;
 		nav->ref_now = now;
 		nav->have_ref = true;
+		nav->ref_rough = false;
 	}
 
 	return nmea_report(nav, gps, num_gps, glo, num_glo);
@@ -861,6 +901,7 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
  * @nav: navigation state
  * @msec: receiver clock
  * @now: the same moment, as for dubhe_nav_update()
+ * @attempt: how many predictions did not help so far; later ones are less strict
  * @msg: message to fill in, zeroed, with room for %DUBHE_MAX_PREDICT satellites
  *
  * This needs the position, time and orbits from before the receiver was off.
@@ -868,7 +909,7 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
  * Return: the number of satellites
  */
 unsigned int dubhe_nav_predict(const struct dubhe_nav *nav, u32 msec, s64 now,
-			       u8 *msg)
+			       unsigned int attempt, u8 *msg)
 {
 	struct dubhe_prediction p;
 	unsigned int i, num = 0;
@@ -878,8 +919,7 @@ unsigned int dubhe_nav_predict(const struct dubhe_nav *nav, u32 msec, s64 now,
 
 	if (!nav->have_ref)
 		return 0;
-	div_s64_rem(now - nav->ref_now + nav->ref_tow_ms, DUBHE_MS_PER_WEEK,
-		    &tow_ms);
+	tow_ms = host_time(nav, now);
 
 	for (i = 0; i < DUBHE_NUM_SV && num < DUBHE_MAX_PREDICT; i++) {
 		const struct dubhe_eph *eph = &nav->eph[i];
@@ -887,12 +927,13 @@ unsigned int dubhe_nav_predict(const struct dubhe_nav *nav, u32 msec, s64 now,
 		if (!eph->valid || eph->health)
 			continue;
 		age = abs(tow_ms / 1000 - eph->toe * 16);
-		if (min(age, GPS_WEEK_SECONDS - age) > GPS_EPH_MAX_AGE)
+		if (min(age, GPS_WEEK_SECONDS - age) > GPS_PREDICT_MAX_AGE)
 			continue;
 
 		kernel_fpu_begin();
 		ok = dubhe_pvt_predict(&nav->pvt, eph, tow_ms,
-				       div_s64(now - nav->ref_now, 1000), &p);
+				       div_s64(now - nav->ref_now, 1000),
+				       nav->ref_rough, attempt, &p);
 		kernel_fpu_end();
 		if (!ok)
 			continue;
@@ -914,4 +955,82 @@ unsigned int dubhe_nav_predict(const struct dubhe_nav *nav, u32 msec, s64 now,
 	put_unaligned_le32(num, msg + 20);
 
 	return num;
+}
+
+static u32 saved_crc(const struct dubhe_saved *saved)
+{
+	size_t start = offsetofend(struct dubhe_saved, crc);
+
+	return crc32_le(~0, (const u8 *)saved + start, sizeof(*saved) - start);
+}
+
+/**
+ * dubhe_nav_save - collect what is worth keeping over a reboot
+ * @nav: navigation state
+ * @now: as for dubhe_nav_update()
+ * @real: the same moment on a clock that keeps running while the host is off
+ * @saved: where to put it, zeroed
+ *
+ * Return: false if there was no position yet
+ */
+bool dubhe_nav_save(const struct dubhe_nav *nav, s64 now, s64 real,
+		    struct dubhe_saved *saved)
+{
+	if (!nav->have_ref)
+		return false;
+
+	saved->magic = DUBHE_SAVED_MAGIC;
+	saved->ref_real = real - (now - nav->ref_now);
+	saved->ref_tow_ms = nav->ref_tow_ms;
+	saved->week_bit = nav->week_bit;
+	saved->week = nav->week;
+	saved->leap_seconds = nav->leap_seconds;
+	memcpy(saved->pos, nav->pvt.ref_pos, sizeof(saved->pos));
+	memcpy(&saved->drift, &nav->pvt.ref_drift, sizeof(saved->drift));
+	saved->iono = nav->iono;
+	memcpy(saved->eph, nav->eph, sizeof(saved->eph));
+	saved->crc = saved_crc(saved);
+
+	return true;
+}
+
+/**
+ * dubhe_nav_restore - start with what was known before a reboot
+ * @nav: navigation state, which is initialized
+ * @now: as for dubhe_nav_update()
+ * @real: as for dubhe_nav_save()
+ * @saved: the result of dubhe_nav_save()
+ *
+ * Return: false if the data are damaged or too old
+ */
+bool dubhe_nav_restore(struct dubhe_nav *nav, s64 now, s64 real,
+		       const struct dubhe_saved *saved)
+{
+	bool ok;
+
+	if (saved->magic != DUBHE_SAVED_MAGIC || saved->crc != saved_crc(saved))
+		return false;
+	if (saved->ref_real > real ||
+	    saved->ref_real < real - GPS_SAVED_MAX_AGE_MS ||
+	    saved->ref_tow_ms < 0 || saved->ref_tow_ms >= DUBHE_MS_PER_WEEK)
+		return false;
+
+	dubhe_nav_init(nav);
+	kernel_fpu_begin();
+	ok = dubhe_pvt_restore(&nav->pvt, saved->pos, saved->drift);
+	kernel_fpu_end();
+	if (!ok)
+		return false;
+
+	nav->ref_now = now - (real - saved->ref_real);
+	nav->ref_tow_ms = saved->ref_tow_ms;
+	nav->ref_rough = true;
+	nav->have_ref = true;
+	nav->week_bit = saved->week_bit;
+	nav->week = saved->week;
+	nav->leap_seconds = saved->leap_seconds;
+	nav->iono = saved->iono;
+	memcpy(nav->eph, saved->eph, sizeof(nav->eph));
+
+	return true;
 }

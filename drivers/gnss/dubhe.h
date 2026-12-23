@@ -165,10 +165,30 @@ struct dubhe_nav {
 	struct dubhe_fix fix;
 	s64 now;		/* host clock in ms, runs while the receiver is off */
 	bool have_ref;
+	bool ref_rough;		/* off by seconds, from the real-time clock */
 	s64 ref_now;		/* host clock at the last fix */
 	s32 ref_tow_ms;		/* and the time in the week then */
 	struct dubhe_pvt pvt;
 	char nmea[DUBHE_NMEA_LEN];
+};
+
+#define DUBHE_SAVED_MAGIC	0x31424844	/* "DHB1", change with the layout */
+
+/* What is worth keeping over a reboot */
+struct dubhe_saved {
+	u32 magic;
+	u32 crc;		/* of everything after this */
+	s64 ref_real;		/* real-time clock at the last fix, in ms */
+	s32 ref_tow_ms;
+	u32 week_bit;
+	u16 week;
+	s8 leap_seconds;
+	u8 reserved[5];
+	u64 pos[3];		/* bit patterns of doubles */
+	u64 drift;
+	struct dubhe_iono iono;
+	u8 reserved2[7];
+	struct dubhe_eph eph[DUBHE_NUM_SV];
 };
 
 void dubhe_nav_init(struct dubhe_nav *nav);
@@ -176,15 +196,21 @@ void dubhe_nav_restart(struct dubhe_nav *nav);
 int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
 		     s64 now);
 unsigned int dubhe_nav_predict(const struct dubhe_nav *nav, u32 msec, s64 now,
-			       u8 *msg);
+			       unsigned int attempt, u8 *msg);
+bool dubhe_nav_save(const struct dubhe_nav *nav, s64 now, s64 real,
+		    struct dubhe_saved *saved);
+bool dubhe_nav_restore(struct dubhe_nav *nav, s64 now, s64 real,
+		       const struct dubhe_saved *saved);
 
 /* Floating point: only call these between kernel_fpu_begin() and _end() */
-unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt,
+unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt, bool pos_ok,
 			       struct dubhe_obs *obs, unsigned int num_obs);
 void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 		     unsigned int num_obs, const struct dubhe_iono *iono,
 		     struct dubhe_fix *fix);
 bool dubhe_pvt_predict(const struct dubhe_pvt *pvt, const struct dubhe_eph *eph,
-		       s32 tow_ms, u32 age, struct dubhe_prediction *out);
+		       s32 tow_ms, u32 age, bool rough, unsigned int attempt,
+		       struct dubhe_prediction *out);
+bool dubhe_pvt_restore(struct dubhe_pvt *pvt, const u64 *pos, u64 drift);
 
 #endif /* _GNSS_DUBHE_H */

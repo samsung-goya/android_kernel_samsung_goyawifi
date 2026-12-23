@@ -20,6 +20,7 @@ config GNSS_DUBHE_SERIAL
 	tristate "Marvell Dubhe GNSS receiver support"
 	depends on SERIAL_DEV_BUS
 	depends on ARM && KERNEL_MODE_NEON
+	select CRC32
 	select FW_LOADER
 	help
 	  Say Y here if you have a Marvell Dubhe GNSS receiver, as found on the
