@@ -19,6 +19,7 @@
 #include <linux/mm.h>
 #include <linux/nospec.h>
 #include <linux/stddef.h>
+#include <linux/string.h>
 #include <linux/sysctl.h>
 #include <linux/unistd.h>
 #include <linux/user.h>
@@ -359,7 +360,7 @@ int arch_dup_task_struct(struct task_struct *dst, struct task_struct *src)
 	fpsimd_save_and_flush_current_state();
 	fpsimd_sync_from_effective_state(src);
 
-	*dst = *src;
+	memcpy_and_pad(dst, arch_task_struct_size, src, sizeof(*dst), 0);
 
 	/*
 	 * Drop stale reference to src's sve_state and convert dst to

@@ -183,7 +183,11 @@ DEFINE_STATIC_KEY_TRUE(vm_numa_stat_key);
  * not restricted from CMA region), when there is sufficient space there.
  * (see __rmqueue()).
  */
+#ifdef CONFIG_CMA
 DEFINE_STATIC_KEY_TRUE(restrict_cma_redirect);
+#else
+DEFINE_STATIC_KEY_FALSE(restrict_cma_redirect);
+#endif
 
 static int __init restrict_cma_redirect_setup(char *str)
 {
@@ -595,7 +599,7 @@ void __meminit init_pageblock_migratetype(struct page *page,
 	unsigned long flags;
 
 	if (unlikely(page_group_by_mobility_disabled &&
-		     migratetype < MIGRATE_PCPTYPES))
+		     migratetype < MIGRATE_FALLBACKS))
 		migratetype = MIGRATE_UNMOVABLE;
 
 	flags = migratetype;
@@ -3455,14 +3459,15 @@ struct page *__rmqueue_pcplist(struct zone *zone, unsigned int order,
 {
 
 	if (cma_redirect_restricted() && alloc_flags & ALLOC_CMA) {
+		struct list_head *cma_list;
 		struct page *page;
 		int cma_migratetype;
 
 		/* Use CMA pcp list */
 		cma_migratetype = get_cma_migrate_type();
-		list = &pcp->lists[order_to_pindex(cma_migratetype, order)];
+		cma_list = &pcp->lists[order_to_pindex(cma_migratetype, order)];
 		page = ___rmqueue_pcplist(zone, order, cma_migratetype,
-					  alloc_flags, pcp, list);
+					  alloc_flags, pcp, cma_list);
 		if (page)
 			return page;
 	}
@@ -3797,6 +3802,7 @@ static inline bool zone_watermark_fast(struct zone *z, unsigned int order,
 				unsigned int alloc_flags, gfp_t gfp_mask)
 {
 	long free_pages;
+	bool is_watermark_ok = false;
 
 	free_pages = zone_page_state(z, NR_FREE_PAGES);
 
@@ -3816,6 +3822,10 @@ static inline bool zone_watermark_fast(struct zone *z, unsigned int order,
 		if (usable_free > mark + z->lowmem_reserve[highest_zoneidx])
 			return true;
 	}
+
+	trace_android_vh_watermark_fast_ok(order, gfp_mask, &is_watermark_ok);
+	if (is_watermark_ok)
+		return true;
 
 	if (__zone_watermark_ok(z, order, mark, highest_zoneidx, alloc_flags,
 					free_pages))

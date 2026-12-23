@@ -8,18 +8,89 @@
 #define _TRACE_HOOK_NET_VH_H
 #include <trace/hooks/vendor_hooks.h>
 
+#ifndef _ANDROID_VH_TCP_STATE_CHANGE_REASON_DEFINED
+#define _ANDROID_VH_TCP_STATE_CHANGE_REASON_DEFINED
+enum tcp_state_change_reason {
+	TCP_STATE_CHANGE_REASON_NORMAL,
+	TCP_STATE_CHANGE_REASON_SYN_RST,
+	TCP_STATE_CHANGE_REASON_WRITE_TIMEOUT,
+	TCP_STATE_CHANGE_REASON_RETRANSMIT
+};
+#endif
+
+/* ACK properties reported by android_vh_tcp_clean_rtx_queue(). */
+#define ANDROID_VH_TCP_ACK_F_DATA_ACKED          0x00004
+#define ANDROID_VH_TCP_ACK_F_RETRANS_DATA_ACKED  0x00008
+#define ANDROID_VH_TCP_ACK_F_SYN_ACKED           0x00010
+#define ANDROID_VH_TCP_ACK_F_ORIG_SACK_ACKED     0x00200
+#define ANDROID_VH_TCP_ACK_F_SACK_RENEGING       0x02000
+#define ANDROID_VH_TCP_ACK_F_ACK_MAYBE_DELAYED   0x10000
+
 struct packet_type;
 struct list_head;
 DECLARE_HOOK(android_vh_ptype_head,
 	TP_PROTO(const struct packet_type *pt, struct list_head *vendor_pt),
 	TP_ARGS(pt, vendor_pt));
 
+struct in6_addr;
+struct sk_buff;
 struct sock;
+struct sockaddr_in6;
+struct sockaddr_in;
+DECLARE_HOOK(android_vh_inet_create,
+	TP_PROTO(struct sock *sk, bool err), TP_ARGS(sk, err));
+DECLARE_HOOK(android_vh_inet_csk_clone_lock,
+	TP_PROTO(struct sock *newsk), TP_ARGS(newsk));
+DECLARE_HOOK(android_vh_sk_alloc,
+	TP_PROTO(struct sock *sk), TP_ARGS(sk));
+DECLARE_HOOK(android_vh_sk_clone,
+	TP_PROTO(struct sock *nsk), TP_ARGS(nsk));
+DECLARE_HOOK(android_vh_sk_free,
+	TP_PROTO(struct sock *sk), TP_ARGS(sk));
+DECLARE_HOOK(android_vh_sock_create,
+	TP_PROTO(struct sock *sk), TP_ARGS(sk));
+DECLARE_HOOK(android_vh_tcp_clean_rtx_queue,
+	TP_PROTO(struct sock *sk, int flag, long seq_rtt_us),
+	TP_ARGS(sk, flag, seq_rtt_us));
+DECLARE_HOOK(android_vh_tcp_fastsyn,
+	TP_PROTO(struct sock *sk), TP_ARGS(sk));
+DECLARE_HOOK(android_vh_tcp_rcv_established_fast_path,
+	TP_PROTO(struct sock *sk), TP_ARGS(sk));
+DECLARE_HOOK(android_vh_tcp_rcv_established_slow_path,
+	TP_PROTO(struct sock *sk), TP_ARGS(sk));
+DECLARE_HOOK(android_vh_tcp_rcv_rtt_update,
+	TP_PROTO(struct sock *sk, u32 sample, int win_dep), TP_ARGS(sk, sample, win_dep));
+DECLARE_HOOK(android_vh_tcp_rcv_synack,
+	TP_PROTO(struct sock *sk), TP_ARGS(sk));
+DECLARE_HOOK(android_vh_tcp_select_window,
+	TP_PROTO(struct sock *sk, u32 *win), TP_ARGS(sk, win));
+DECLARE_HOOK(android_vh_tcp_sock_error,
+	TP_PROTO(struct sock *sk), TP_ARGS(sk));
+DECLARE_HOOK(android_vh_tcp_state_change,
+	TP_PROTO(struct sock *sk, enum tcp_state_change_reason reason, int state),
+	TP_ARGS(sk, reason, state));
+DECLARE_HOOK(android_vh_tcp_update_rtt,
+	TP_PROTO(struct sock *sk, long rtt), TP_ARGS(sk, rtt));
+DECLARE_HOOK(android_vh_tcp_v4_connect,
+	TP_PROTO(struct sock *sk, const struct sockaddr_in *usin), TP_ARGS(sk, usin));
+DECLARE_HOOK(android_vh_tcp_v6_connect,
+	TP_PROTO(struct sock *sk, const struct sockaddr_in6 *usin, int addr_len),
+	TP_ARGS(sk, usin, addr_len));
+DECLARE_HOOK(android_vh_udp_unicast_rcv_skb,
+	TP_PROTO(struct sk_buff *skb, struct sock *sk),
+	TP_ARGS(skb, sk));
+DECLARE_HOOK(android_vh_udp_v4_sendmsg,
+	TP_PROTO(struct sock *sk, __be32 daddr, __be16 dport),
+	TP_ARGS(sk, daddr, dport));
+DECLARE_HOOK(android_vh_udp_v6_sendmsg,
+	TP_PROTO(struct sock *sk, const struct in6_addr *daddr, __be16 dport),
+	TP_ARGS(sk, daddr, dport));
+DECLARE_HOOK(android_vh_uplink_send_msg,
+	TP_PROTO(struct sock *sk), TP_ARGS(sk));
 DECLARE_HOOK(android_vh_tcp_write_timeout_estab_retrans,
 	TP_PROTO(struct sock *sk), TP_ARGS(sk));
 DECLARE_HOOK(android_vh_receive_sock,
 	TP_PROTO(struct sock *sk), TP_ARGS(sk));
-struct sk_buff;
 DECLARE_HOOK(android_vh_task_get_classid,
 	TP_PROTO(const struct sk_buff *skb, u32 *classid), TP_ARGS(skb, classid));
 /* macro versions of hooks are no longer required */

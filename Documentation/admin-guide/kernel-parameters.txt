@@ -3251,6 +3251,25 @@ Kernel parameters
 			max_snp_asid == min_sev_asid-1, will effectively make
 			SEV-ES unusable.
 
+	kvm-arm.host_s2=
+			[KVM,ARM,EARLY] Configure the host stage-2 memory pool.
+			Format: <mode>[,keep=<size>]
+
+			cma: (default) Use a CMA region for the host stage-2
+			     memory pool, allowing it to be reclaimed by the
+			     host when not in use.
+
+			carveout: Use a static carveout for the host stage-2
+			          memory pool.
+
+			keep=<size>:
+				  Specify an amount of memory (in bytes, with
+				  optional K/M/G suffix) to retain in the
+				  hypervisor's host stage-2 pool after init,
+				  preventing the host from completely draining
+				  it at boot. This only makes sense with the
+				  mode "cma".
+
 	kvm-arm.hyp_lm_size_mb=
 			[KVM,ARM,EARLY] Maximum amount of contiguous memory mappable in
 			the pKVM hypervisor linear map, in MB. Any attempt to map more
@@ -3362,6 +3381,22 @@ Kernel parameters
 	kvm-intel.nested=
 			[KVM,Intel] Control nested virtualization feature in
 			KVM/VMX. Default is 1 (enabled).
+
+	kvm-intel.pkvm= [KVM,Intel,EARLY] If CONFIG_PKVM_INTEL is set, control
+			whether to enable pKVM hypervisor, i.e. deprivilege the
+			host as a VM running in non-root VMX mode under the
+			control of pKVM hypervisor that is running in root VMX
+			mode and allows running guests whose state is protected
+			from the host. Default is 0 (disabled).
+
+	kvm-intel.pkvm_relax_cpu_bugs=
+			[KVM,Intel] If kvm-intel.pkvm=1, control whether run
+			pKVM hypervisor when pKVM is not able to mitigate all
+			CPU vulnerabilities. By default, this parameter is true
+			to allow pKVM hypervisor to run to enable pKVM usage
+			even when it cannot mitigate all CPU vulnerabilities
+			for the development purpose. It should be set to false
+			for the production purpose.
 
 	kvm-intel.unrestricted_guest=
 			[KVM,Intel] Control KVM's use of unrestricted guest
@@ -5602,6 +5637,13 @@ Kernel parameters
 	pty.legacy_count=
 			[KNL] Number of legacy pty's. Overwrites compiled-in
 			default number.
+
+	pvmfw=size[KMG][@offset[KMG]]
+			[KVM,X86-64] Physical memory region containing the Protected VM
+			Firmware (pvmfw) provided by the bootloader. If pKVM hypervisor
+			is enabled, it protects the pvmfw memory region from the host
+			and runs protected guests with pvmfw as their entry point
+			to ensure their secure boot.
 
 	quiet		[KNL,EARLY] Disable most log messages
 

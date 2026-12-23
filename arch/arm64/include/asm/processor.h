@@ -447,5 +447,7 @@ int set_tsc_mode(unsigned int val);
 #define GET_TSC_CTL(adr)        get_tsc_mode((adr))
 #define SET_TSC_CTL(val)        set_tsc_mode((val))
 
+void *android_task_vendor_data(struct task_struct *p);
+
 #endif /* __ASSEMBLER__ */
 #endif /* __ASM_PROCESSOR_H */

@@ -279,6 +279,40 @@ u64 cpu_logical_map(unsigned int cpu)
 }
 EXPORT_SYMBOL_GPL(cpu_logical_map);
 
+#define ANDROID_TASK_STRUCT_VENDOR_SIZE_MAX 512
+
+static u8 android_init_task_vendor_data_pad[ANDROID_TASK_STRUCT_VENDOR_SIZE_MAX]
+	__aligned(L1_CACHE_BYTES);
+
+void *android_task_vendor_data(struct task_struct *p)
+{
+	if (p == &init_task)
+		return android_init_task_vendor_data_pad;
+
+	return p + 1;
+}
+EXPORT_SYMBOL_GPL(android_task_vendor_data);
+
+static int __init android_task_struct_size_setup(char *str)
+{
+	u64 size;
+
+	if (!str)
+		return -EINVAL;
+
+	size = memparse(str, &str);
+	if (size > ANDROID_TASK_STRUCT_VENDOR_SIZE_MAX) {
+		pr_warn("task_struct vendor size %llu exceeds max (%u)\n",
+			size, ANDROID_TASK_STRUCT_VENDOR_SIZE_MAX);
+		return -EINVAL;
+	}
+
+	arch_task_struct_size = sizeof(struct task_struct) + size;
+
+	return 0;
+}
+early_param("android_arch_task_struct_size", android_task_struct_size_setup);
+
 void __init __no_sanitize_address setup_arch(char **cmdline_p)
 {
 	setup_initial_init_mm(_text, _etext, _edata, _end);
@@ -297,6 +331,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	 * cpufeature code and early parameters.
 	 */
 	jump_label_init();
+	arch_task_struct_size = sizeof(struct task_struct);
 	parse_early_param();
 
 	dynamic_scs_init();

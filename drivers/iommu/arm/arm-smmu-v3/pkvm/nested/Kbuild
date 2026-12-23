@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 # Hypervisor part of the pKVM SMMUv3 nested driver, as a pKVM module.
-hyp-obj-y := arm-smmu-v3-hyp.o ../arm-smmu-v3-lib-hyp.o ../../arm-smmu-v3-common-lib.o \
-	     ../../../../io-pgtable-arm.o ../../../../../../lib/hweight.o
+hyp-obj-y := arm-smmu-v3-hyp.o
+smmu-hyp-prefix :=
+include $(srctree)/drivers/iommu/arm/arm-smmu-v3/pkvm/Kbuild.common
 include $(srctree)/arch/arm64/kvm/hyp/nvhe/Makefile.module

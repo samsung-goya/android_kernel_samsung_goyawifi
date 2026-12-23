@@ -28,6 +28,13 @@
 static LIST_HEAD(reset_list);
 static DEFINE_MUTEX(driver_lock);
 
+struct vfio_platform_reset_node {
+	struct list_head link;
+	const char *compat;
+	struct module *owner;
+	vfio_platform_reset_fn_t of_reset;
+};
+
 static vfio_platform_reset_fn_t vfio_platform_lookup_reset(const char *compat,
 					struct module **module)
 {
@@ -207,7 +214,7 @@ static int vfio_platform_call_reset(struct vfio_platform_device *vdev,
 		return vfio_platform_acpi_call_reset(vdev, extra_dbg);
 	} else if (vdev->of_reset) {
 		dev_info(vdev->device, "reset\n");
-		return vdev->of_reset(vdev);
+		return vdev->of_reset(vdev->device);
 	}
 
 	dev_warn(vdev->device, "no reset function found!\n");
@@ -219,9 +226,15 @@ void vfio_platform_close_device(struct vfio_device *core_vdev)
 	struct vfio_platform_device *vdev =
 		container_of(core_vdev, struct vfio_platform_device, vdev);
 	const char *extra_dbg = NULL;
-	int ret;
+	int ret = 0;
 
-	ret = vfio_platform_call_reset(vdev, &extra_dbg);
+	/* The reset runs with the reference that LOW_POWER_ENTRY dropped */
+	if (vdev->low_power)
+		ret = pm_runtime_get_sync(vdev->device);
+
+	/* A device that failed to resume is not reset, its registers may be off. */
+	if (ret >= 0)
+		ret = vfio_platform_call_reset(vdev, &extra_dbg);
 	if (WARN_ON(ret && vdev->reset_required)) {
 		dev_warn(
 			vdev->device,
@@ -252,6 +265,8 @@ int vfio_platform_open_device(struct vfio_device *core_vdev)
 	ret = pm_runtime_get_sync(vdev->device);
 	if (ret < 0)
 		goto err_rst;
+
+	vdev->low_power = false;
 
 	ret = vfio_platform_call_reset(vdev, &extra_dbg);
 	if (ret && vdev->reset_required) {
@@ -371,12 +386,64 @@ long vfio_platform_ioctl(struct vfio_device *core_vdev,
 		return ret;
 
 	} else if (cmd == VFIO_DEVICE_RESET) {
-		return vfio_platform_call_reset(vdev, NULL);
+		int ret;
+
+		/* The device may be in low power. */
+		ret = pm_runtime_resume_and_get(vdev->device);
+		if (ret)
+			return ret;
+
+		ret = vfio_platform_call_reset(vdev, NULL);
+		pm_runtime_put(vdev->device);
+
+		return ret;
 	}
 
 	return -ENOTTY;
 }
 EXPORT_SYMBOL_GPL(vfio_platform_ioctl);
+
+static int vfio_platform_pm(struct vfio_device *core_vdev, u32 flags, bool enter)
+{
+	int ret = vfio_check_feature(flags, 0, VFIO_DEVICE_FEATURE_SET, 0);
+	struct vfio_platform_device *vdev =
+		container_of(core_vdev, struct vfio_platform_device, vdev);
+
+	if (ret != 1)
+		return ret;
+
+	guard(mutex)(&vdev->igate);
+
+	if (vdev->low_power == enter)
+		return 0;
+
+	if (enter) {
+		pm_runtime_put(vdev->device);
+	} else {
+		/* On failure the device stays in low power, without the reference. */
+		ret = pm_runtime_resume_and_get(vdev->device);
+		if (ret)
+			return ret;
+	}
+
+	vdev->low_power = enter;
+
+	return 0;
+}
+
+int vfio_platform_ioctl_feature(struct vfio_device *core_vdev, u32 flags, void __user *arg,
+				size_t argsz)
+{
+	switch (flags & VFIO_DEVICE_FEATURE_MASK) {
+	case VFIO_DEVICE_FEATURE_LOW_POWER_ENTRY:
+		return vfio_platform_pm(core_vdev, flags, true);
+	case VFIO_DEVICE_FEATURE_LOW_POWER_EXIT:
+		return vfio_platform_pm(core_vdev, flags, false);
+	}
+
+	return -ENOTTY;
+}
+EXPORT_SYMBOL_GPL(vfio_platform_ioctl_feature);
 
 static ssize_t vfio_platform_read_mmio(struct vfio_platform_region *reg,
 				       char __user *buf, size_t count,
@@ -445,6 +512,10 @@ ssize_t vfio_platform_read(struct vfio_device *core_vdev,
 		container_of(core_vdev, struct vfio_platform_device, vdev);
 	unsigned int index = VFIO_PLATFORM_OFFSET_TO_INDEX(*ppos);
 	loff_t off = *ppos & VFIO_PLATFORM_OFFSET_MASK;
+
+	/* Only readable through mmap*/
+	if (core_vdev->protected)
+		return -EINVAL;
 
 	if (index >= vdev->num_regions)
 		return -EINVAL;
@@ -528,6 +599,10 @@ ssize_t vfio_platform_write(struct vfio_device *core_vdev, const char __user *bu
 		container_of(core_vdev, struct vfio_platform_device, vdev);
 	unsigned int index = VFIO_PLATFORM_OFFSET_TO_INDEX(*ppos);
 	loff_t off = *ppos & VFIO_PLATFORM_OFFSET_MASK;
+
+	/* Only writable through mmap*/
+	if (core_vdev->protected)
+		return -EINVAL;
 
 	if (index >= vdev->num_regions)
 		return -EINVAL;
@@ -669,11 +744,25 @@ void vfio_platform_release_common(struct vfio_platform_device *vdev)
 }
 EXPORT_SYMBOL_GPL(vfio_platform_release_common);
 
-void __vfio_platform_register_reset(struct vfio_platform_reset_node *node)
+int __vfio_platform_register_reset(const char *compat,
+				   vfio_platform_reset_fn_t fn,
+				   struct module *owner)
 {
+	struct vfio_platform_reset_node *node;
+
+	node = kzalloc_obj(*node, GFP_KERNEL);
+	if (!node)
+		return -ENOMEM;
+
+	node->compat = compat;
+	node->owner = owner;
+	node->of_reset = fn;
+
 	mutex_lock(&driver_lock);
 	list_add(&node->link, &reset_list);
 	mutex_unlock(&driver_lock);
+
+	return 0;
 }
 EXPORT_SYMBOL_GPL(__vfio_platform_register_reset);
 
@@ -686,14 +775,41 @@ void vfio_platform_unregister_reset(const char *compat,
 	list_for_each_entry_safe(iter, temp, &reset_list, link) {
 		if (!strcmp(iter->compat, compat) && (iter->of_reset == fn)) {
 			list_del(&iter->link);
+			kfree(iter);
 			break;
 		}
 	}
 
 	mutex_unlock(&driver_lock);
-
 }
 EXPORT_SYMBOL_GPL(vfio_platform_unregister_reset);
+
+void __iomem *vfio_platform_region_ioaddr(struct device *dev,
+					  unsigned int index,
+					  resource_size_t *size)
+{
+	struct vfio_platform_device *vdev = dev_get_drvdata(dev);
+	struct vfio_platform_region *reg;
+
+	if (!vdev || index >= vdev->num_regions)
+		return ERR_PTR(-EINVAL);
+
+	reg = &vdev->regions[index];
+	if (!(reg->type & VFIO_PLATFORM_REGION_TYPE_MMIO))
+		return ERR_PTR(-EINVAL);
+
+	if (!reg->ioaddr) {
+		reg->ioaddr = ioremap(reg->addr, reg->size);
+		if (!reg->ioaddr)
+			return ERR_PTR(-ENOMEM);
+	}
+
+	if (size)
+		*size = reg->size;
+
+	return reg->ioaddr;
+}
+EXPORT_SYMBOL_GPL(vfio_platform_region_ioaddr);
 
 MODULE_VERSION(DRIVER_VERSION);
 MODULE_LICENSE("GPL v2");
