@@ -41,6 +41,10 @@
 #define P2_43		P2(43)
 #define P2_55		P2(55)
 
+/* Of the Earth, to that of the ionosphere at a height of 350 km */
+#define IONO_RADIUS_RATIO	(6378136.3 / (6378136.3 + 350e3))
+#define SBAS_GRID_AGE	600	/* seconds */
+
 #define MAX_ITER	10
 #define MIN_ELEVATION	5	/* degrees */
 #define MAX_RESIDUAL	60.0	/* metres */
@@ -194,6 +198,13 @@ static double m_atan2(double y, double x)
 static s32 m_round(double x)
 {
 	return (s32)(x < 0 ? x - 0.5 : x + 0.5);
+}
+
+static int m_floor(double x)
+{
+	int i = (int)x;
+
+	return i > x ? i - 1 : i;
 }
 
 static double m_dot(const double *a, const double *b)
@@ -390,6 +401,98 @@ static double iono_delay(const struct dubhe_iono *iono, double lat, double lon,
 	return amp * f * LIGHT_SPEED;
 }
 
+/* Vertical delay at a grid point. Returns false if it is not known. */
+static bool sbas_point(const struct dubhe_sbas *sbas, int lat, int lon,
+		       double *delay)
+{
+	const struct dubhe_sbas_point *point;
+
+	if (lat < -85 || lat > 85)
+		return false;
+	point = &sbas->grid[(lat + 85) / 5]
+			   [((lon + 180) / 5 + DUBHE_SBAS_COLUMNS) %
+			    DUBHE_SBAS_COLUMNS];
+	if (!point->valid || (u16)(sbas->seconds - point->time) > SBAS_GRID_AGE)
+		return false;
+	*delay = point->delay / 8.0;
+
+	return true;
+}
+
+/*
+ * Delay from the map of the ionosphere that SBAS satellites send, at the point
+ * where the signal passes through it. Returns -1 if that is not on the map.
+ */
+static double sbas_delay(const struct dubhe_sbas *sbas, double lat, double lon,
+			 double el, double az)
+{
+	double se, ce, sa, ca, s, c, sp, cp, q, psi, v[4], w[4], x, y, sum;
+	int la, lo, step, i, num, missing;
+
+	if (!sbas->source || el < 0.02)
+		return -1;
+
+	m_sincos(el, &se, &ce);
+	m_sincos(az, &sa, &ca);
+	m_sincos(lat, &s, &c);
+	q = IONO_RADIUS_RATIO * ce;
+	psi = PI / 2 - el - m_atan2(q, m_sqrt(1 - q * q));
+	m_sincos(psi, &sp, &cp);
+	s = s * cp + c * sp * ca;
+	c = m_sqrt(1 - s * s);
+	x = sp * sa / c;
+	lat = m_atan2(s, c) * 180 / PI;
+	lon = (lon + m_atan2(x, m_sqrt(1 - x * x))) * 180 / PI;
+
+	/* Squares of 5 degrees, or 10 if there are not enough points */
+	for (step = 5; step <= 10; step += 5) {
+		/* The rows of the larger ones are at 5, 15, 25, ... */
+		la = m_floor((lat - (step - 5)) / step) * step + step - 5;
+		lo = m_floor(lon / step) * step;
+		x = (lon - lo) / step;
+		y = (lat - la) / step;
+		w[0] = (1 - x) * (1 - y);
+		w[1] = x * (1 - y);
+		w[2] = x * y;
+		w[3] = (1 - x) * y;
+
+		num = 0;
+		missing = 0;
+		for (i = 0; i < 4; i++) {
+			if (sbas_point(sbas, la + (i > 1 ? step : 0),
+				       lo + (i == 1 || i == 2 ? step : 0),
+				       &v[i]))
+				num++;
+			else
+				missing = i;
+		}
+		if (num < 3)
+			continue;
+		if (num == 3) {
+			/* A plane through the others, but only between them */
+			i = (missing + 2) % 4;
+			if (missing == 0 || missing == 3)
+				x = 1 - x;
+			if (missing < 2)
+				y = 1 - y;
+			if (x + y > 1)
+				continue;
+			w[missing] = 0;
+			v[missing] = 0;
+			w[i] = 1 - x - y;
+			w[i ^ 1] = x;
+			w[3 - i] = y;
+		}
+
+		for (sum = 0, i = 0; i < 4; i++)
+			sum += w[i] * v[i];
+
+		return sum / m_sqrt(1 - q * q);
+	}
+
+	return -1;
+}
+
 static double tropo_delay(double sin_el)
 {
 	return 2.47 / ((sin_el < 0.05 ? 0.05 : sin_el) + 0.0121);
@@ -521,7 +624,9 @@ static void look(struct dubhe_pvt *pvt, struct dubhe_obs *obs, unsigned int num,
 		obs[i].azimuth = m_round(az * 180 / PI) % 360;
 		pvt->s[i].up = up;
 
-		delay = iono_delay(iono, lat, lon, el, az, t0);
+		delay = sbas_delay(pvt->sbas, lat, lon, el, az);
+		if (delay < 0)
+			delay = iono_delay(iono, lat, lon, el, az, t0);
 		if (obs[i].glo)
 			delay *= GLO_IONO_SCALE;
 		pvt->s[i].range += delay + tropo_delay(up);
@@ -852,7 +957,7 @@ unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt, bool pos_ok,
 
 void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 		     unsigned int num, const struct dubhe_iono *iono,
-		     struct dubhe_fix *fix)
+		     const struct dubhe_sbas *sbas, struct dubhe_fix *fix)
 {
 	double d[4], t, t0, lat, lon, h, vn, ve, a, dt, enu[3], s, c, sl, cl;
 	const double *x = pvt->x, *v = pvt->x + X_VEL;
@@ -862,6 +967,8 @@ void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 
 	fix->valid = false;
 	fix->num_used = 0;
+	fix->corrected = false;
+	pvt->sbas = sbas;
 	if (!num)
 		return;
 
@@ -897,6 +1004,12 @@ void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 				 pvt->s[i].clk_rate * LIGHT_SPEED;
 		for (k = 0; k < 3; k++)
 			pvt->s[i].vel[k] = vel[k];
+
+		if (obs[i].corrected) {
+			for (k = 0; k < 3; k++)
+				pvt->s[i].pos[k] += obs[i].pos_error[k] * 1e-3;
+			pvt->s[i].pr += obs[i].range_error * 1e-3;
+		}
 	}
 
 	dt = (obs[0].msec - pvt->msec) * 1e-3;
@@ -980,8 +1093,11 @@ void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 	fix->vdop = dop(enu[2]);
 	fix->pdop = dop(enu[0] + enu[1] + enu[2]);
 
-	for (i = 0; i < num; i++)
+	for (i = 0; i < num; i++) {
 		obs[i].used = pvt->s[i].ok;
+		if (obs[i].used && obs[i].corrected)
+			fix->corrected = true;
+	}
 
 	a = m_atan2(ve, vn) * 180 / PI;
 	if (a < 0)

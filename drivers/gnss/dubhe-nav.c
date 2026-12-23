@@ -61,6 +61,10 @@
 /* Reports give the frequency channel, counted from one */
 #define GLO_FREQ_OFFSET		8
 
+/* NMEA has SBAS satellites from 33 on */
+#define SBAS_NMEA_OFFSET	(-87)
+#define SBAS_FIRST_SV		120
+
 void dubhe_nav_init(struct dubhe_nav *nav)
 {
 	memset(nav, 0, sizeof(*nav));
@@ -72,6 +76,7 @@ void dubhe_nav_restart(struct dubhe_nav *nav)
 {
 	memset(nav->ch, 0, sizeof(nav->ch));
 	memset(nav->glo, 0, sizeof(nav->glo));
+	dubhe_sbas_restart(&nav->sbas);
 	nav->pvt.tracking = false;
 	nav->fix.valid = false;
 }
@@ -783,7 +788,8 @@ static int nmea_report(struct dubhe_nav *nav, const struct dubhe_view *gps,
 	if (fix->valid) {
 		s32 geoid = dubhe_geoid_height(fix->lat, fix->lon);
 
-		len = nmea_add(nav, len, ",1,%02u,%u.%02u", fix->num_used,
+		len = nmea_add(nav, len, ",%c,%02u,%u.%02u",
+			       fix->corrected ? '2' : '1', fix->num_used,
 			       fix->hdop / 100, fix->hdop % 100);
 		/* Above the sea, and the sea above the ellipsoid */
 		geoid = DIV_ROUND_CLOSEST(geoid, 100);
@@ -820,9 +826,33 @@ static int nmea_report(struct dubhe_nav *nav, const struct dubhe_view *gps,
 	} else {
 		len = nmea_add(nav, len, ",,");
 	}
-	len = nmea_add(nav, len, ",%s,,,%c", date, fix->valid ? 'A' : 'N');
+	len = nmea_add(nav, len, ",%s,,,%c", date,
+		       !fix->valid ? 'N' : fix->corrected ? 'D' : 'A');
 
 	return nmea_end(nav, start, len);
+}
+
+/* Correct what SBAS knows about, and drop satellites that it warns of */
+static void apply_sbas(struct dubhe_nav *nav)
+{
+	unsigned int i, num = 0;
+
+	dubhe_sbas_set_time(&nav->sbas, nav->now);
+	for (i = 0; i < nav->num_obs; i++)
+		if (dubhe_sbas_correct(&nav->sbas, &nav->obs[i], nav->now))
+			nav->obs[num++] = nav->obs[i];
+	nav->num_obs = num;
+}
+
+static bool sbas_in_view(const struct dubhe_nav *nav, u8 sv)
+{
+	unsigned int i;
+
+	for (i = 0; i < DUBHE_SBAS_CHANNELS; i++)
+		if (nav->sbas.ch[i].sv == sv)
+			return dubhe_sbas_active(&nav->sbas.ch[i], nav->now);
+
+	return false;
 }
 
 /**
@@ -837,10 +867,11 @@ static int nmea_report(struct dubhe_nav *nav, const struct dubhe_view *gps,
 int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
 		     s64 now)
 {
-	struct dubhe_view gps[DUBHE_NUM_SV], glo[DUBHE_NUM_GLO];
+	struct dubhe_view gps[DUBHE_NUM_SV + DUBHE_SBAS_CHANNELS];
+	struct dubhe_view glo[DUBHE_NUM_GLO];
 	const u8 *glo_rec[DUBHE_NUM_GLO] = {};
 	unsigned int pos, num_gps = 0, num_glo = 0, idx;
-	u32 msec = get_unaligned_le32(msg + 8), seen = 0;
+	u32 msec = get_unaligned_le32(msg + 8), seen = 0, sbas_seen = 0;
 	const u8 *rec;
 
 	nav->now = now;
@@ -854,6 +885,16 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
 		if (rec[4] == DUBHE_SYSTEM_GLONASS && idx < DUBHE_NUM_GLO &&
 		    !glo_rec[idx])
 			glo_rec[idx] = rec;
+
+		/* SBAS counts as GPS; its symbols come in another message */
+		if (rec[4] == DUBHE_SYSTEM_GPS && sbas_in_view(nav, rec[0]) &&
+		    !(sbas_seen & BIT(rec[0] - SBAS_FIRST_SV))) {
+			sbas_seen |= BIT(rec[0] - SBAS_FIRST_SV);
+			gps[num_gps].sv = rec[0] + SBAS_NMEA_OFFSET;
+			gps[num_gps++].cn0 =
+				min(get_unaligned_le16(rec + 12) / 10, 99);
+			continue;
+		}
 		if (rec[4] != DUBHE_SYSTEM_GPS || idx >= DUBHE_NUM_SV ||
 		    seen & BIT(idx))
 			continue;
@@ -873,6 +914,7 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
 					 nav->obs, nav->num_obs);
 	kernel_fpu_end();
 	unwrap_times(nav);
+	apply_sbas(nav);
 
 	for (idx = 0; idx < DUBHE_NUM_GLO; idx++) {
 		rec = glo_rec[idx];
@@ -890,7 +932,7 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
 
 	kernel_fpu_begin();
 	dubhe_pvt_solve(&nav->pvt, nav->obs, nav->num_obs, &nav->iono,
-			&nav->fix);
+			&nav->sbas, &nav->fix);
 	kernel_fpu_end();
 
 	/* Rounding and week wraps can leave this just outside the week */
@@ -907,6 +949,20 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
 	}
 
 	return nmea_report(nav, gps, num_gps, glo, num_glo);
+}
+
+/**
+ * dubhe_nav_symbols - handle one second of symbols from SBAS satellites
+ * @nav: navigation state
+ * @msg: message with the symbols
+ * @len: its length
+ * @now: as for dubhe_nav_update()
+ */
+void dubhe_nav_symbols(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
+		       s64 now)
+{
+	dubhe_sbas_set_time(&nav->sbas, now);
+	dubhe_sbas_update(&nav->sbas, msg, len, now);
 }
 
 /**

@@ -82,6 +82,8 @@
 /* Messages from the receiver */
 #define DUBHE_MSG_MEAS		0x37
 #define DUBHE_MSG_STATUS	0x3d
+#define DUBHE_MSG_SYMBOLS	0x78	/* from SBAS satellites */
+#define DUBHE_SYMBOLS_HDR_LEN	12
 
 #define DUBHE_STATUS_READY	0
 #define DUBHE_STATUS_IDLE	1
@@ -137,6 +139,7 @@ struct dubhe {
 	unsigned int rx_len;
 	u32 last_msec;
 	u32 search_msec;		/* last search, or nothing missing */
+	u32 sbas_msec;			/* the same for SBAS */
 	unsigned int predictions;	/* sent since the last position */
 	bool assisted;			/* new orbits, not yet used to predict */
 	u8 rx[DUBHE_MAX_RX];
@@ -300,6 +303,32 @@ static void dubhe_search_glonass(struct dubhe *dubhe)
 	dubhe_send(dubhe, DUBHE_MSG_CONTROL, msg, sizeof(msg));
 }
 
+/* The receiver only looks for SBAS satellites when it is asked to */
+static void dubhe_check_sbas(struct dubhe *dubhe, u32 msec, s64 now)
+{
+	u8 msg[DUBHE_MSG_ASSIST_LEN] = {};
+	const struct dubhe_nav *nav = &dubhe->nav;
+	unsigned int i;
+
+	for (i = 0; i < DUBHE_SBAS_CHANNELS; i++)
+		if (dubhe_sbas_active(&nav->sbas.ch[i], now))
+			dubhe->sbas_msec = msec;
+
+	/* The position tells which ones there are */
+	if (!nav->fix.valid || msec - dubhe->sbas_msec < DUBHE_SEARCH_MS)
+		return;
+
+	dubhe->sbas_msec = msec;
+	dev_dbg(&dubhe->serdev->dev, "searching for SBAS\n");
+	put_unaligned_le32(DUBHE_ASSIST_SATELLITES, msg + 8);
+	/* One list: satellites to be tracked, by GPS number from 120 on */
+	put_unaligned_le32(1, msg + 12);
+	put_unaligned_le32(1, msg + 16);
+	put_unaligned_le32(dubhe_sbas_visible(nav->fix.lat, nav->fix.lon),
+			   msg + 28);
+	dubhe_send(dubhe, DUBHE_MSG_ASSIST, msg, sizeof(msg));
+}
+
 static bool dubhe_has_glonass(const u8 *msg, unsigned int len)
 {
 	unsigned int pos;
@@ -379,6 +408,7 @@ static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
 	gnss_insert_raw(dubhe->gdev, dubhe->nav.nmea, nmea_len);
 
 	dubhe_check_search(dubhe, msg, len, msec, now);
+	dubhe_check_sbas(dubhe, msec, now);
 }
 
 static void dubhe_handle_msg(struct dubhe *dubhe)
@@ -420,6 +450,13 @@ static void dubhe_handle_msg(struct dubhe *dubhe)
 	case DUBHE_MSG_MEAS:
 		if (len >= DUBHE_MEAS_HDR_LEN)
 			dubhe_handle_meas(dubhe, msg, len);
+		break;
+	case DUBHE_MSG_SYMBOLS:
+		if (len < DUBHE_SYMBOLS_HDR_LEN)
+			break;
+		scoped_guard(mutex, &dubhe->nav_lock)
+			dubhe_nav_symbols(&dubhe->nav, msg, len,
+					  ktime_to_ms(ktime_get_boottime()));
 		break;
 	}
 }
@@ -749,6 +786,7 @@ static int dubhe_begin(struct dubhe *dubhe)
 	dubhe->escape = false;
 	dubhe->last_msec = 0;
 	dubhe->search_msec = 0;
+	dubhe->sbas_msec = 0;
 	dubhe->predictions = 0;
 
 	ret = serdev_device_open(dubhe->serdev);

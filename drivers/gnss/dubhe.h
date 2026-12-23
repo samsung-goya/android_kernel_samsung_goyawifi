@@ -68,6 +68,9 @@ struct dubhe_obs {
 	s32 frac;
 	s32 doppler;		/* 2^-21 cycles per ms */
 	u32 msec;		/* receiver clock */
+	bool corrected;		/* these two are known, in mm */
+	s32 pos_error[3];
+	s32 range_error;
 	/* Results */
 	bool used;
 	s16 elevation;		/* degrees */
@@ -76,6 +79,7 @@ struct dubhe_obs {
 
 struct dubhe_fix {
 	bool valid;
+	bool corrected;		/* with the help of SBAS */
 	u8 num_used;
 	s32 tow_ms;		/* GPS time in the week */
 	s32 lat, lon;		/* 1e-7 degrees */
@@ -83,6 +87,69 @@ struct dubhe_fix {
 	s32 speed_mm_s;
 	s32 course;		/* 0.01 degrees */
 	u16 pdop, hdop, vdop;	/* 0.01 */
+};
+
+#define DUBHE_SBAS_NUM_SV	19	/* 120 to 138 */
+#define DUBHE_SBAS_CHANNELS	3
+#define DUBHE_SBAS_BITS		628	/* decoded at a time */
+#define DUBHE_SBAS_SATS		51
+#define DUBHE_SBAS_BANDS	9
+#define DUBHE_SBAS_POINTS	201
+#define DUBHE_SBAS_ROWS		35	/* latitude, from -85 degrees */
+#define DUBHE_SBAS_COLUMNS	72	/* longitude, from -180 degrees */
+
+struct dubhe_sbas_channel {
+	u8 sv;
+	u8 phase;		/* where messages were found */
+	bool locked;
+	u8 misses;
+	u16 start;
+	u16 num;
+	u32 msec;		/* receiver time of the last symbols */
+	s64 time;		/* and host time, both in ms */
+	u8 symbols[2 * DUBHE_SBAS_BITS + 1];
+};
+
+/* Errors of a satellite, as transmitted (see RTCA DO-229) */
+struct dubhe_sbas_sat {
+	u8 sv;
+	u8 quality;
+	bool have_fast;
+	bool have_long;
+	bool velocity;		/* vel, af1 and time are there */
+	u8 iode;
+	s16 fast;
+	s16 pos[3], af0;
+	s8 vel[3], af1;
+	u16 time;
+	s64 fast_time;
+	s64 long_time;
+};
+
+/* Vertical delay in the ionosphere, in 1/8 m */
+struct dubhe_sbas_point {
+	u16 delay : 9;
+	u16 valid : 1;
+	u16 time;		/* seconds, wraps */
+};
+
+struct dubhe_sbas {
+	struct dubhe_sbas_channel ch[DUBHE_SBAS_CHANNELS];
+	/* What follows is from this satellite */
+	u8 source;
+	s64 source_time;
+	u8 iodp, iodi;
+	u8 num_sats;
+	struct dubhe_sbas_sat sat[DUBHE_SBAS_SATS];
+	struct {
+		u8 num;
+		u8 point[DUBHE_SBAS_POINTS];
+	} band[DUBHE_SBAS_BANDS];
+	u16 seconds;		/* host time, for the ages of these: */
+	struct dubhe_sbas_point grid[DUBHE_SBAS_ROWS][DUBHE_SBAS_COLUMNS];
+	/* Scratch space for the decoder */
+	u32 from[DUBHE_SBAS_BITS][4];
+	u8 bits[DUBHE_SBAS_BITS];
 };
 
 #define DUBHE_NUM_STATES	9
@@ -96,6 +163,7 @@ struct dubhe_pvt {
 	bool tracking;
 	u8 misfits;
 	u32 msec;
+	const struct dubhe_sbas *sbas;
 	/* Position and clock drift at the last fix */
 	bool have_ref;
 	double ref_pos[3];
@@ -169,6 +237,7 @@ struct dubhe_nav {
 	s64 ref_now;		/* host clock at the last fix */
 	s32 ref_tow_ms;		/* and the time in the week then */
 	struct dubhe_pvt pvt;
+	struct dubhe_sbas sbas;
 	char nmea[DUBHE_NMEA_LEN];
 };
 
@@ -204,6 +273,24 @@ bool dubhe_nav_restore(struct dubhe_nav *nav, s64 now, s64 real,
 bool dubhe_nav_assist(struct dubhe_nav *nav, s64 now, s64 real,
 		      const struct dubhe_saved *saved);
 
+void dubhe_nav_symbols(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
+		       s64 now);
+
+/* Receiving symbols right now */
+static inline bool dubhe_sbas_active(const struct dubhe_sbas_channel *ch,
+				     s64 now)
+{
+	return ch->sv && now - ch->time < 2500;
+}
+
+void dubhe_sbas_update(struct dubhe_sbas *sbas, const u8 *msg,
+		       unsigned int len, s64 now);
+void dubhe_sbas_set_time(struct dubhe_sbas *sbas, s64 now);
+void dubhe_sbas_restart(struct dubhe_sbas *sbas);
+bool dubhe_sbas_correct(const struct dubhe_sbas *sbas, struct dubhe_obs *obs,
+			s64 now);
+u32 dubhe_sbas_visible(s32 lat, s32 lon);
+
 s32 dubhe_geoid_height(s32 lat, s32 lon);
 
 /* Floating point: only call these between kernel_fpu_begin() and _end() */
@@ -211,7 +298,7 @@ unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt, bool pos_ok,
 			       struct dubhe_obs *obs, unsigned int num_obs);
 void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 		     unsigned int num_obs, const struct dubhe_iono *iono,
-		     struct dubhe_fix *fix);
+		     const struct dubhe_sbas *sbas, struct dubhe_fix *fix);
 bool dubhe_pvt_predict(const struct dubhe_pvt *pvt, const struct dubhe_eph *eph,
 		       s32 tow_ms, u32 age, bool rough, unsigned int attempt,
 		       struct dubhe_prediction *out);

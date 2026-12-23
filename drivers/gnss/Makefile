@@ -10,7 +10,8 @@ obj-$(CONFIG_GNSS_SERIAL)		+= gnss-serial.o
 gnss-serial-y := serial.o
 
 obj-$(CONFIG_GNSS_DUBHE_SERIAL)		+= gnss-dubhe.o
-gnss-dubhe-y := dubhe.o dubhe-geoid.o dubhe-nav.o dubhe-pvt.o
+gnss-dubhe-y := dubhe.o dubhe-geoid.o dubhe-nav.o dubhe-pvt.o \
+		dubhe-sbas.o
 CFLAGS_dubhe-pvt.o += $(CC_FLAGS_FPU)
 CFLAGS_REMOVE_dubhe-pvt.o += $(CC_FLAGS_NO_FPU)
 
