@@ -664,6 +664,13 @@ static int nmea_position(struct dubhe_nav *nav, int len)
 	return nmea_angle(nav, len, nav->fix.lon, 3, "EW");
 }
 
+/* In units of 0.1 m */
+static int nmea_height(struct dubhe_nav *nav, int len, s32 height)
+{
+	return nmea_add(nav, len, ",%s%u.%u,M", height < 0 ? "-" : "",
+			abs(height) / 10, abs(height) % 10);
+}
+
 /* UTC in units of 10 ms since 1970; without a week only the time is right */
 static s64 utc_time(const struct dubhe_nav *nav)
 {
@@ -771,20 +778,21 @@ static int nmea_report(struct dubhe_nav *nav, const struct dubhe_view *gps,
 				talker = "GN";
 	}
 
-	/*
-	 * There is no geoid model, so give the height above the ellipsoid and
-	 * a separation of zero, which adds up to the right thing
-	 */
 	len = nmea_add(nav, len, "$%sGGA,%s", talker, time);
 	len = nmea_position(nav, len);
-	if (fix->valid)
-		len = nmea_add(nav, len, ",1,%02u,%u.%02u,%s%u.%u,M,0.0,M,,",
-			       fix->num_used, fix->hdop / 100, fix->hdop % 100,
-			       fix->height_mm < 0 ? "-" : "",
-			       abs(fix->height_mm) / 1000,
-			       abs(fix->height_mm) % 1000 / 100);
-	else
+	if (fix->valid) {
+		s32 geoid = dubhe_geoid_height(fix->lat, fix->lon);
+
+		len = nmea_add(nav, len, ",1,%02u,%u.%02u", fix->num_used,
+			       fix->hdop / 100, fix->hdop % 100);
+		/* Above the sea, and the sea above the ellipsoid */
+		geoid = DIV_ROUND_CLOSEST(geoid, 100);
+		len = nmea_height(nav, len, fix->height_mm / 100 - geoid);
+		len = nmea_height(nav, len, geoid);
+		len = nmea_add(nav, len, ",,");
+	} else {
 		len = nmea_add(nav, len, ",0,00,,,M,,M,,");
+	}
 	len = nmea_end(nav, 0, len);
 
 	/* With both systems in use there is one of these for each */

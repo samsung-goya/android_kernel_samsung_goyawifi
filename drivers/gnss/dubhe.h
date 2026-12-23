@@ -204,6 +204,8 @@ bool dubhe_nav_restore(struct dubhe_nav *nav, s64 now, s64 real,
 bool dubhe_nav_assist(struct dubhe_nav *nav, s64 now, s64 real,
 		      const struct dubhe_saved *saved);
 
+s32 dubhe_geoid_height(s32 lat, s32 lon);
+
 /* Floating point: only call these between kernel_fpu_begin() and _end() */
 unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt, bool pos_ok,
 			       struct dubhe_obs *obs, unsigned int num_obs);
