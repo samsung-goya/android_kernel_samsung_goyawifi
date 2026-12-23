@@ -71,6 +71,8 @@
 #define DUBHE_MSG_ASSIST	0x56
 #define DUBHE_MSG_ASSIST_LEN	304
 #define DUBHE_ASSIST_SATELLITES	31
+#define DUBHE_ASSIST_PREDICT	33
+#define DUBHE_MSG_PREDICT_LEN	1704
 
 /* Messages from the receiver */
 #define DUBHE_MSG_MEAS		0x37
@@ -243,6 +245,28 @@ static void dubhe_search_gps(struct dubhe *dubhe)
 	dubhe_send(dubhe, DUBHE_MSG_ASSIST, msg, sizeof(msg));
 }
 
+/*
+ * If the position, time and orbits are still known, the receiver does not have
+ * to search all frequencies.
+ */
+static void dubhe_predict(struct dubhe *dubhe, u32 msec, s64 now)
+{
+	unsigned int num;
+
+	u8 *msg __free(kfree) = kzalloc(DUBHE_MSG_PREDICT_LEN, GFP_KERNEL);
+	if (!msg)
+		return;
+
+	num = dubhe_nav_predict(&dubhe->nav, msec, now, msg);
+	if (!num)
+		return;
+
+	dev_dbg(&dubhe->serdev->dev, "predicted %u satellites\n", num);
+	put_unaligned_le32(DUBHE_ASSIST_PREDICT, msg + 8);
+	put_unaligned_le32(1, msg + 16);	/* use it in running searches */
+	dubhe_send(dubhe, DUBHE_MSG_ASSIST, msg, DUBHE_MSG_PREDICT_LEN);
+}
+
 static void dubhe_search_glonass(struct dubhe *dubhe)
 {
 	u8 msg[DUBHE_MSG_CONTROL_LEN] = {};
@@ -273,7 +297,7 @@ static bool dubhe_has_glonass(const u8 *msg, unsigned int len)
  * software, wait for a position before that.
  */
 static void dubhe_check_search(struct dubhe *dubhe, const u8 *msg,
-			       unsigned int len, u32 msec)
+			       unsigned int len, u32 msec, s64 now)
 {
 	bool fix = dubhe->nav.fix.valid;
 
@@ -288,10 +312,12 @@ static void dubhe_check_search(struct dubhe *dubhe, const u8 *msg,
 	dubhe->search_msec = msec;
 	dev_dbg(&dubhe->serdev->dev, "searching for %s\n",
 		fix ? "GLONASS" : "GPS");
-	if (fix)
+	if (fix) {
 		dubhe_search_glonass(dubhe);
-	else
+	} else {
 		dubhe_search_gps(dubhe);
+		dubhe_predict(dubhe, msec, now);
+	}
 }
 
 static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
@@ -299,6 +325,7 @@ static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
 {
 	u8 ack[DUBHE_MSG_MEAS_ACK_LEN] = {};
 	u32 msec = get_unaligned_le32(msg + 8);
+	s64 now = ktime_to_ms(ktime_get_boottime());
 	int nmea_len;
 
 	put_unaligned_le32(msec, ack + 8);
@@ -309,14 +336,15 @@ static void dubhe_handle_meas(struct dubhe *dubhe, const u8 *msg,
 	/* Reports are repeated several times a second */
 	if (msec - dubhe->last_msec < 900)
 		return;
+	if (!dubhe->last_msec)
+		dubhe_predict(dubhe, msec, now);
 	dubhe->last_msec = msec;
 
-	nmea_len = dubhe_nav_update(&dubhe->nav, msg, len,
-				    ktime_to_ms(ktime_get_boottime()));
+	nmea_len = dubhe_nav_update(&dubhe->nav, msg, len, now);
 	dubhe->nav_time = ktime_get_boottime_seconds();
 	gnss_insert_raw(dubhe->gdev, dubhe->nav.nmea, nmea_len);
 
-	dubhe_check_search(dubhe, msg, len, msec);
+	dubhe_check_search(dubhe, msg, len, msec, now);
 }
 
 static void dubhe_handle_msg(struct dubhe *dubhe)

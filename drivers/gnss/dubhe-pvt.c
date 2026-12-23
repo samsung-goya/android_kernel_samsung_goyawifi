@@ -59,6 +59,12 @@
 #define MAX_POS_DEV	100.0
 #define MAX_MISFITS	10
 
+/* How far off a prediction can be */
+#define PREDICT_TIME_DEV	0.05	/* seconds */
+#define PREDICT_RATE_DEV	50.0	/* m/s */
+#define PREDICT_POS_DEV		1000.0	/* metres */
+#define PREDICT_SPEED		30.0	/* m/s while the receiver was off */
+
 enum { X_POS, X_VEL = 3, X_CLOCK = 6, X_DRIFT, X_DELAY };
 
 static double m_abs(double x)
@@ -981,5 +987,79 @@ void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 
 	for (k = 0; k < 3; k++)
 		pvt->ref_pos[k] = x[k];
+	pvt->ref_drift = x[X_DRIFT];
 	pvt->have_ref = true;
+}
+
+/* Distance to a satellite, and its clock error, at the time of reception */
+static double predict_range(const struct dubhe_eph *eph, const double *x,
+			    double t, double *travel, double *up)
+{
+	double pos[3], los[3], clk = 0, range = 0, s, c;
+	int i, k;
+
+	*travel = 0.075;
+	for (i = 0; i < 3; i++) {
+		sat_pos(eph, t - *travel, pos, &clk);
+		m_sincos(EARTH_RATE * *travel, &s, &c);
+		los[0] = pos[0] * c + pos[1] * s - x[0];
+		los[1] = pos[1] * c - pos[0] * s - x[1];
+		los[2] = pos[2] - x[2];
+		range = m_sqrt(m_dot(los, los));
+		*travel = range / LIGHT_SPEED;
+	}
+	for (*up = 0, k = 0; k < 3; k++)
+		*up += los[k] * x[k];
+	*up /= range * m_sqrt(m_dot(x, x));
+
+	return range - clk * LIGHT_SPEED;
+}
+
+static u32 float_bits(double x)
+{
+	union { float f; u32 w; } u = { .f = x };
+
+	return u.w;
+}
+
+static u64 double_bits(double x)
+{
+	union { double d; u64 w; } u = { .d = x };
+
+	return u.w;
+}
+
+/*
+ * Predict what the receiver will see of a satellite at @tow_ms, from the
+ * position and clock drift of @age seconds ago. Returns false if the satellite
+ * is not in view.
+ */
+bool dubhe_pvt_predict(const struct dubhe_pvt *pvt, const struct dubhe_eph *eph,
+		       s32 tow_ms, u32 age, struct dubhe_prediction *out)
+{
+	double t = tow_ms * 1e-3, r[3], up = 0, rate, dev;
+	double travel;
+	int i;
+
+	if (!pvt->have_ref)
+		return false;
+
+	for (i = 0; i < 3; i++)
+		r[i] = predict_range(eph, pvt->ref_pos, t + i - 1, &travel, &up);
+	if (up < 0.05)
+		return false;
+
+	rate = (r[2] - r[0]) / 2 + pvt->ref_drift;
+	dev = PREDICT_POS_DEV + PREDICT_SPEED * age;
+	out->range_dev = (u32)dev;
+	out->time_dev = float_bits(PREDICT_TIME_DEV);
+	out->code_dev = float_bits(PREDICT_TIME_DEV + dev / LIGHT_SPEED);
+	out->doppler = float_bits(-rate / L1_WAVELENGTH);
+	out->doppler_rate = float_bits((2 * r[1] - r[0] - r[2]) /
+				       L1_WAVELENGTH);
+	out->rate_dev = float_bits(PREDICT_RATE_DEV);
+	out->rx_time = double_bits(t);
+	out->tx_time = double_bits(t - r[1] / LIGHT_SPEED);
+
+	return true;
 }

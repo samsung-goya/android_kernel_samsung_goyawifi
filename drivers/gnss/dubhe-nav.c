@@ -855,3 +855,63 @@ int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
 
 	return nmea_report(nav, gps, num_gps, glo, num_glo);
 }
+
+/**
+ * dubhe_nav_predict - tell the receiver what to expect from the satellites
+ * @nav: navigation state
+ * @msec: receiver clock
+ * @now: the same moment, as for dubhe_nav_update()
+ * @msg: message to fill in, zeroed, with room for %DUBHE_MAX_PREDICT satellites
+ *
+ * This needs the position, time and orbits from before the receiver was off.
+ *
+ * Return: the number of satellites
+ */
+unsigned int dubhe_nav_predict(const struct dubhe_nav *nav, u32 msec, s64 now,
+			       u8 *msg)
+{
+	struct dubhe_prediction p;
+	unsigned int i, num = 0;
+	s32 tow_ms, age;
+	bool ok;
+	u8 *rec;
+
+	if (!nav->have_ref)
+		return 0;
+	div_s64_rem(now - nav->ref_now + nav->ref_tow_ms, DUBHE_MS_PER_WEEK,
+		    &tow_ms);
+
+	for (i = 0; i < DUBHE_NUM_SV && num < DUBHE_MAX_PREDICT; i++) {
+		const struct dubhe_eph *eph = &nav->eph[i];
+
+		if (!eph->valid || eph->health)
+			continue;
+		age = abs(tow_ms / 1000 - eph->toe * 16);
+		if (min(age, GPS_WEEK_SECONDS - age) > GPS_EPH_MAX_AGE)
+			continue;
+
+		kernel_fpu_begin();
+		ok = dubhe_pvt_predict(&nav->pvt, eph, tow_ms,
+				       div_s64(now - nav->ref_now, 1000), &p);
+		kernel_fpu_end();
+		if (!ok)
+			continue;
+
+		rec = msg + DUBHE_PREDICT_HDR_LEN + num++ * DUBHE_PREDICT_LEN;
+		rec[0] = i + 1;
+		rec[1] = DUBHE_SYSTEM_GPS;
+		put_unaligned_le32(msec, rec + 4);
+		put_unaligned_le32(p.range_dev, rec + 8);
+		put_unaligned_le32(p.time_dev, rec + 12);
+		put_unaligned_le32(p.code_dev, rec + 16);
+		put_unaligned_le32(p.doppler, rec + 20);
+		put_unaligned_le32(p.doppler_rate, rec + 24);
+		put_unaligned_le32(p.doppler_rate, rec + 28);
+		put_unaligned_le32(p.rate_dev, rec + 32);
+		put_unaligned_le64(p.rx_time, rec + 40);
+		put_unaligned_le64(p.tx_time, rec + 48);
+	}
+	put_unaligned_le32(num, msg + 20);
+
+	return num;
+}

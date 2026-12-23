@@ -22,6 +22,11 @@
 
 #define DUBHE_NMEA_LEN		2048
 
+/* Satellite predictions, as sent to the receiver */
+#define DUBHE_PREDICT_HDR_LEN	24
+#define DUBHE_PREDICT_LEN	56
+#define DUBHE_MAX_PREDICT	12
+
 /* Broadcast orbit and clock, as transmitted (see IS-GPS-200) */
 struct dubhe_eph {
 	bool valid;
@@ -91,9 +96,10 @@ struct dubhe_pvt {
 	bool tracking;
 	u8 misfits;
 	u32 msec;
-	/* Position at the last fix */
+	/* Position and clock drift at the last fix */
 	bool have_ref;
 	double ref_pos[3];
+	double ref_drift;
 	double x[DUBHE_NUM_STATES];
 	double p[DUBHE_NUM_STATES][DUBHE_NUM_STATES];
 	/* Scratch space for each satellite */
@@ -103,6 +109,18 @@ struct dubhe_pvt {
 		bool ok;
 	} s[DUBHE_MAX_OBS];
 	double n[4][8];
+};
+
+/* What to expect from a satellite; bit patterns of floating-point numbers */
+struct dubhe_prediction {
+	u32 range_dev;		/* metres, but a whole number */
+	u32 time_dev;		/* seconds */
+	u32 code_dev;
+	u32 doppler;		/* Hz */
+	u32 doppler_rate;	/* Hz/s */
+	u32 rate_dev;		/* m/s */
+	u64 rx_time;		/* seconds in the week */
+	u64 tx_time;
 };
 
 struct dubhe_channel {
@@ -157,6 +175,8 @@ void dubhe_nav_init(struct dubhe_nav *nav);
 void dubhe_nav_restart(struct dubhe_nav *nav);
 int dubhe_nav_update(struct dubhe_nav *nav, const u8 *msg, unsigned int len,
 		     s64 now);
+unsigned int dubhe_nav_predict(const struct dubhe_nav *nav, u32 msec, s64 now,
+			       u8 *msg);
 
 /* Floating point: only call these between kernel_fpu_begin() and _end() */
 unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt,
@@ -164,5 +184,7 @@ unsigned int dubhe_pvt_resolve(const struct dubhe_pvt *pvt,
 void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 		     unsigned int num_obs, const struct dubhe_iono *iono,
 		     struct dubhe_fix *fix);
+bool dubhe_pvt_predict(const struct dubhe_pvt *pvt, const struct dubhe_eph *eph,
+		       s32 tow_ms, u32 age, struct dubhe_prediction *out);
 
 #endif /* _GNSS_DUBHE_H */
