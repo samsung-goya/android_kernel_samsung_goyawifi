@@ -883,10 +883,11 @@ void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 			code /= 1.023e6;
 			t = obs[i].tx_ms * 1e-3 + code;
 			sat_pos(obs[i].eph, t, pvt->s[i].pos, &pvt->s[i].clk);
-			sat_pos(obs[i].eph, t + 0.5, pos, &clk);
+			/* Later by more, the velocity would not be that at @t */
+			sat_pos(obs[i].eph, t + P2(10), pos, &clk);
 			for (k = 0; k < 3; k++)
-				vel[k] = (pos[k] - pvt->s[i].pos[k]) * 2;
-			pvt->s[i].clk_rate = (clk - pvt->s[i].clk) * 2;
+				vel[k] = (pos[k] - pvt->s[i].pos[k]) * 1024;
+			pvt->s[i].clk_rate = (clk - pvt->s[i].clk) * 1024;
 		}
 
 		/* The range includes the error of the receiver's own clock */
@@ -923,8 +924,14 @@ void dubhe_pvt_solve(struct dubhe_pvt *pvt, struct dubhe_obs *obs,
 		if (!solve(pvt, obs, num, iono, t0, start))
 			return;
 	}
-	for (i = 0; i < num; i++)
-		pvt->s[i].rate += m_dot(pvt->s[i].row, pvt->s[i].vel);
+	for (i = 0; i < num; i++) {
+		/* Turned with the Earth, like the position in look() */
+		a = EARTH_RATE * pvt->s[i].range / LIGHT_SPEED;
+		d[0] = pvt->s[i].vel[0] + a * pvt->s[i].vel[1];
+		d[1] = pvt->s[i].vel[1] - a * pvt->s[i].vel[0];
+		d[2] = pvt->s[i].vel[2];
+		pvt->s[i].rate += m_dot(pvt->s[i].row, d);
+	}
 
 	if (!pvt->tracking) {
 		if (!acquire(pvt, obs, num, iono, t0))
