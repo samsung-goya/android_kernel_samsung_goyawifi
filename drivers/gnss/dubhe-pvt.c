@@ -30,7 +30,7 @@
 #define GLO_IONO_SCALE	0.966
 #define GLO_STEP	60.0	/* seconds */
 /* Delay of GLONASS in this receiver, as measured, and how sure that is */
-#define GLO_DELAY	144.0	/* metres */
+#define GLO_DELAY	-157.0	/* metres */
 #define GLO_DELAY_DEV	20.0
 
 #define P2(n)		(1.0 / (1ULL << (n)))
