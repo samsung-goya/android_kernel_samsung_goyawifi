@@ -15,6 +15,7 @@
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/psci.h>
 #include <linux/smp.h>
 #include <linux/soc/mmp/pxa988-pm.h>
 #include <linux/spinlock.h>
@@ -32,6 +33,8 @@
 #include <asm/tlbflush.h>
 
 #include <trace/events/ipi.h>
+
+#include "common.h"
 
 /* APMU register offsets (base 0xd4282800) */
 #define APMU_DSI1_CLK_RES_CTRL		0x044
@@ -171,6 +174,7 @@ static bool cpu_done[2];
 static atomic_t pxa988_exit_barrier;
 static u32 saved_apcr;
 static u32 saved_awucrm;
+static bool optee;
 
 static inline void pxa988_clean_var(void *addr, size_t size)
 {
@@ -540,6 +544,14 @@ static void pxa988_log_wakeup_source(void)
 	}
 }
 
+/* Maintenance broadcast while this core was not coherent did not reach it. */
+static __always_inline void pxa988_flush_missed(void)
+{
+	asm volatile("mcr p15, 0, %0, c7, c5, 0" : : "r" (0));	/* ICIALLU */
+	local_flush_bp_all();
+	local_flush_tlb_all();
+}
+
 static int notrace pxa988_powerdown_finisher(unsigned long arg)
 {
 	void __iomem *scu = (void __iomem *)arg;
@@ -585,12 +597,29 @@ abort:
 		"isb\n"
 		: "=&r" (v) : : "cc");
 
-	/* Maintenance broadcast by the other core was missed until now. */
-	asm volatile("mcr p15, 0, %0, c7, c5, 0" : : "r" (0));	/* ICIALLU */
-	local_flush_bp_all();
-	local_flush_tlb_all();
+	pxa988_flush_missed();
 
 	return 1;
+}
+
+/*
+ * With OP-TEE, cores leave coherency, power down and wake up in the Secure
+ * world. The argument tells it whether the L2 loses its contents.
+ */
+static int notrace pxa988_psci_finisher(unsigned long l2_off)
+{
+	psci_ops.cpu_suspend(l2_off, __pa_symbol(cpu_resume));
+	pxa988_flush_missed();
+
+	return 1;
+}
+
+static __always_inline void pxa988_power_down(enum pxa988_lpm_state state)
+{
+	if (optee)
+		cpu_suspend(state == LPM_D2_UDR, pxa988_psci_finisher);
+	else
+		cpu_suspend((unsigned long)scu_base, pxa988_powerdown_finisher);
 }
 
 static void __maybe_unused pxa988_poke_core(unsigned int cpu)
@@ -675,7 +704,7 @@ static __cpuidle int pxa988_enter_lpm(unsigned int cpu,
 	pxa988_set_lpm_regs(cpu, target);
 
 	ct_cpuidle_enter();
-	cpu_suspend((unsigned long)scu_base, pxa988_powerdown_finisher);
+	pxa988_power_down(target);
 	ct_cpuidle_exit();
 
 	WRITE_ONCE(cpu_going_down[cpu], false);
@@ -890,7 +919,8 @@ static int pxa988_pm_enter(suspend_state_t state)
 		pxa988_l2_retained = 0;
 		pxa988_clean_var(&pxa988_l2_retained, sizeof(u32));
 #ifdef CONFIG_CACHE_L2X0
-		outer_disable();
+		if (!optee)
+			outer_disable();
 #endif
 	} else {
 		pxa988_l2_retained = 1;
@@ -899,7 +929,7 @@ static int pxa988_pm_enter(suspend_state_t state)
 
 	pxa988_set_lpm_regs(cpu, lpm);
 
-	cpu_suspend((unsigned long)scu_base, pxa988_powerdown_finisher);
+	pxa988_power_down(lpm);
 
 	pxa988_clr_lpm_regs(cpu, true);
 	pxa988_log_wakeup_source();
@@ -908,7 +938,7 @@ static int pxa988_pm_enter(suspend_state_t state)
 	pxa988_wakeupgen_set_edge_wake(false);
 
 #ifdef CONFIG_CACHE_L2X0
-	if (lpm == LPM_D2_UDR)
+	if (lpm == LPM_D2_UDR && !optee)
 		outer_resume();
 #endif
 
@@ -934,6 +964,8 @@ static int __init pxa988_pm_init(void)
 	    !of_machine_is_compatible("marvell,pxa986"))
 		return 0;
 
+	optee = pxa988_has_optee();
+
 	np = of_find_compatible_node(NULL, NULL, "marvell,pxa988-apmu");
 	if (np) {
 		apmu_base = of_iomap(np, 0);
@@ -958,8 +990,9 @@ static int __init pxa988_pm_init(void)
 		of_node_put(np);
 	}
 
+	/* With OP-TEE the SCU and the warm reset vector are Secure-only. */
 	np = of_find_compatible_node(NULL, NULL, "arm,cortex-a9-scu");
-	if (np) {
+	if (np && !optee) {
 		scu_base = of_iomap(np, 0);
 		of_node_put(np);
 	}
@@ -985,7 +1018,13 @@ static int __init pxa988_pm_init(void)
 		of_node_put(np);
 	}
 
-	if (!apmu_base || !mpmu_base || !scu_base || !gic_dist_base) {
+	if (optee && !psci_ops.cpu_suspend) {
+		pr_err("pxa988-pm: OP-TEE without PSCI cpu_suspend\n");
+		return -ENODEV;
+	}
+
+	if (!apmu_base || !mpmu_base || !gic_dist_base ||
+	    (!scu_base && !optee)) {
 		pr_err("pxa988-pm: missing APMU, MPMU, SCU or GIC base\n");
 		return -ENODEV;
 	}
@@ -1033,7 +1072,7 @@ static int __init pxa988_pm_init(void)
 
 	/* Ensure CIU warm reset vector points at our per-CPU dispatcher */
 	np = of_find_compatible_node(NULL, NULL, "marvell,pxa988-ciu");
-	if (np) {
+	if (np && !optee) {
 		void __iomem *ciu = of_iomap(np, 0);
 
 		if (ciu) {
