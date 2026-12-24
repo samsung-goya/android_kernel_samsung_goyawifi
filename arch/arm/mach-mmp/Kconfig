@@ -59,6 +59,7 @@ config MACH_MMP3_DT
 config MACH_PXA988_DT
 	bool "Support PXA988/PXA986 (ARMv7) platforms with Device Tree"
 	depends on ARCH_MULTI_V7
+	select ARCH_NEEDS_CPU_IDLE_COUPLED if SMP
 	select ARM_GIC
 	select CACHE_L2X0
 	select CPU_PM if PM || CPU_IDLE

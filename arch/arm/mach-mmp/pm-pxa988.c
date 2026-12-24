@@ -7,6 +7,7 @@
 #include <linux/bits.h>
 #include <linux/cpu_pm.h>
 #include <linux/cpuidle.h>
+#include <linux/delay.h>
 #include <linux/cpumask.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -18,6 +19,7 @@
 #include <linux/soc/mmp/pxa988-pm.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
+#include <linux/tick.h>
 
 #include <asm/cacheflush.h>
 #include <asm/cp15.h>
@@ -28,6 +30,8 @@
 #include <asm/smp_scu.h>
 #include <asm/suspend.h>
 #include <asm/tlbflush.h>
+
+#include <trace/events/ipi.h>
 
 /* APMU register offsets (base 0xd4282800) */
 #define APMU_DSI1_CLK_RES_CTRL		0x044
@@ -80,6 +84,11 @@
 #define MPMU_APCR			0x1000
 #define MPMU_AWUCRS			0x1048
 #define MPMU_AWUCRM			0x104c
+
+/* How long CPU0 waits for CPU1 to power down, and between wake requests */
+#define PXA988_CORE_OFF_US		1000
+#define PXA988_REPOKE_US		50
+#define PXA988_WAKE_US			2000
 
 /* ICU global mask register offsets */
 #define ICU_GBL_MASK_CPU0		0x114
@@ -150,14 +159,11 @@ static void __iomem *core_idle_reg[2];
 static void __iomem *mp_cfg_reg[2];
 static const u32 icu_gbl_mask_off[2] = { ICU_GBL_MASK_CPU0, ICU_GBL_MASK_CPU1 };
 
-/* Maximum runtime cpuidle state (0=C1, 1=C2, 2=D1p, 3=D1). */
-static int pxa988_max_lpm = LPM_C1;
-module_param_named(max_lpm, pxa988_max_lpm, int, 0644);
-
 static atomic_t pxa988_c2_disabled = ATOMIC_INIT(0);
 static DEFINE_RAW_SPINLOCK(pxa988_lpm_lock);
-static int cpu_req_state[2];
-static int cluster_entered_state;
+static bool cpu_going_down[2];
+static bool cpu_done[2];
+static atomic_t pxa988_exit_barrier;
 static u32 saved_apcr;
 static u32 saved_awucrm;
 
@@ -407,10 +413,11 @@ static void pxa988_set_lpm_regs(unsigned int cpu, enum pxa988_lpm_state state)
 		fallthrough;
 	case LPM_D1P:
 		apcr |= PXA988_PMUM_AXISD;
-		mp_cfg |= PMUA_MP_IDLE | PMUA_MP_POWER_DOWN |
-			  PMUA_MP_SCU_SRAM_POWER_DOWN | PMUA_MP_MASK_CLK_OFF;
 		fallthrough;
 	case LPM_C2:
+		/* The cluster goes down once both cores have voted for it. */
+		mp_cfg |= PMUA_MP_IDLE | PMUA_MP_POWER_DOWN |
+			  PMUA_MP_SCU_SRAM_POWER_DOWN | PMUA_MP_MASK_CLK_OFF;
 		core_cfg |= PMUA_CORE_IDLE | PMUA_CORE_POWER_DOWN |
 			    PMUA_CORE_L1_SRAM_POWER_DOWN;
 		break;
@@ -574,92 +581,185 @@ abort:
 	return 1;
 }
 
+static void __maybe_unused pxa988_poke_core(unsigned int cpu)
+{
+	dsb(sy);
+	writel_relaxed(APMU_WAKEUP_CORE(cpu), apmu_base +
+		       APMU_COREn_WAKEUP_CTL(raw_smp_processor_id()));
+}
+
+#ifdef CONFIG_SMP
+/*
+ * SGIs cannot wake a core that is powered down, as the APMU masks the GIC.
+ * Ask the APMU too. It ignores that while the core is still on its way down,
+ * so repeat it until the core says it is back.
+ */
+static void pxa988_ipi_wakeup(const struct cpumask *mask)
+{
+	unsigned int cpu, us;
+
+	for_each_cpu(cpu, mask)
+		pxa988_poke_core(cpu);
+
+	/* Pairs with the barrier in pxa988_enter_lpm() */
+	smp_mb();
+	for_each_cpu(cpu, mask) {
+		if (cpu == raw_smp_processor_id())
+			continue;
+		for (us = 1; READ_ONCE(cpu_going_down[cpu]) &&
+			     us < PXA988_WAKE_US; us++) {
+			if (us % PXA988_REPOKE_US == 0)
+				pxa988_poke_core(cpu);
+			udelay(1);
+		}
+	}
+}
+#endif
+
 #ifdef CONFIG_CPU_IDLE
-static int pxa988_enter_lpm_idle(unsigned int cpu, enum pxa988_lpm_state req,
-				 bool is_s2idle)
+static bool pxa988_core_is_off(unsigned int cpu)
+{
+	return readl_relaxed(apmu_base + APMU_CORE_STATUS) &
+	       APMU_CORE_STATUS_IDLE(cpu);
+}
+
+/*
+ * Power down this core. CPU0 must come last: it also picks how deep the whole
+ * cluster goes, so CPU1 has to be off or offline by then. Returns the state
+ * entered, or LPM_C1 if the core never tried.
+ */
+static __cpuidle int pxa988_enter_lpm(unsigned int cpu,
+				      enum pxa988_lpm_state req, bool is_s2idle)
 {
 	enum pxa988_lpm_state target = LPM_C2;
-	int other = cpu ^ 1;
-	unsigned long flags;
 
-	if (!is_s2idle && (atomic_read(&pxa988_c2_disabled) > 0 ||
-			   pxa988_max_lpm < LPM_C2)) {
-		cpu_do_idle();
+	/*
+	 * From here on the GIC may not be able to wake this core. Senders check
+	 * the flag after raising an SGI, see pxa988_ipi_wakeup().
+	 */
+	WRITE_ONCE(cpu_going_down[cpu], true);
+	smp_mb();
+	if (readl(gic_dist_base + GIC_DIST_PENDING_SET) || cpu_pm_enter()) {
+		WRITE_ONCE(cpu_going_down[cpu], false);
 		return LPM_C1;
 	}
 
-	if (!is_s2idle && req > pxa988_max_lpm)
-		req = pxa988_max_lpm;
-
-	raw_spin_lock_irqsave(&pxa988_lpm_lock, flags);
-	cpu_req_state[cpu] = req;
-
-	if (req >= LPM_D1P &&
-	    (num_online_cpus() == 1 ||
-	     (cpu_req_state[other] >= LPM_D1P &&
-	      (readl_relaxed(apmu_base + APMU_CORE_STATUS) &
-	       APMU_CORE_STATUS_IDLE(other))))) {
-		enum pxa988_lpm_state coupled = min_t(int, req,
-						      num_online_cpus() == 1 ?
-						      req : cpu_req_state[other]);
-
-		if (coupled >= LPM_D1 && (is_s2idle || pxa988_can_enter_d1()))
+	if (cpu == 0) {
+		if (req >= LPM_D1 && (is_s2idle || pxa988_can_enter_d1()))
 			target = LPM_D1;
-		else if (is_s2idle || pxa988_can_enter_d1p())
+		else if (req >= LPM_D1P && (is_s2idle || pxa988_can_enter_d1p()))
 			target = LPM_D1P;
 
-		if (target >= LPM_D1P) {
-			cluster_entered_state = target;
-			pxa988_l2_retained = 1;
-			pxa988_clean_var(&pxa988_l2_retained, sizeof(u32));
-			if (is_s2idle)
-				pxa988_arm_mfpr_edge_wake();
-			if (target == LPM_D1)
-				pxa988_save_wakeup_sources();
-			cpu_cluster_pm_enter();
-		}
+		pxa988_l2_retained = 1;
+		pxa988_clean_var(&pxa988_l2_retained, sizeof(u32));
+		if (is_s2idle)
+			pxa988_arm_mfpr_edge_wake();
+		if (target == LPM_D1)
+			pxa988_save_wakeup_sources();
+		cpu_cluster_pm_enter();
 	}
 
 	pxa988_set_reset_handler(cpu, __pa(pxa988_cpu_resume));
 	pxa988_set_lpm_regs(cpu, target);
-	raw_spin_unlock_irqrestore(&pxa988_lpm_lock, flags);
 
-	cpu_pm_enter();
+	ct_cpuidle_enter();
 	cpu_suspend((unsigned long)scu_base, pxa988_powerdown_finisher);
+	ct_cpuidle_exit();
 
-	raw_spin_lock_irqsave(&pxa988_lpm_lock, flags);
-	cpu_req_state[cpu] = LPM_C1;
+	WRITE_ONCE(cpu_going_down[cpu], false);
 	pxa988_clr_lpm_regs(cpu, false);
 
-	if (cluster_entered_state >= LPM_D1P) {
-		if (cluster_entered_state == LPM_D1)
+	if (cpu == 0) {
+		if (target == LPM_D1)
 			pxa988_restore_wakeup_sources();
 		pxa988_disarm_mfpr_edge_wake();
-		pxa988_wakeupgen_set_edge_wake(false);
-		cluster_entered_state = LPM_C1;
-		/* The other core may be running on a GIC that kept its state. */
-		if (!(readl_relaxed(gic_dist_base + GIC_DIST_CTRL) & 1))
-			cpu_cluster_pm_exit();
+		if (target >= LPM_D1P)
+			pxa988_wakeupgen_set_edge_wake(false);
 	}
-	raw_spin_unlock_irqrestore(&pxa988_lpm_lock, flags);
+
+	/* Only if the cluster really lost power, and only the first core. */
+	raw_spin_lock(&pxa988_lpm_lock);
+	if (!(readl_relaxed(gic_dist_base + GIC_DIST_CTRL) & 1))
+		cpu_cluster_pm_exit();
+	raw_spin_unlock(&pxa988_lpm_lock);
 
 	cpu_pm_exit();
 
 	return target;
 }
 
-static int pxa988_enter_idle(struct cpuidle_device *dev,
-			     struct cpuidle_driver *drv, int index)
+/*
+ * Runtime idle: the coupled framework brings both cores here together, so
+ * neither powers down while the other still runs and sends it SGIs.
+ */
+static __cpuidle int pxa988_enter_idle(struct cpuidle_device *dev,
+				       struct cpuidle_driver *drv, int index)
 {
-	return pxa988_enter_lpm_idle(dev->cpu, (enum pxa988_lpm_state)index,
-				     false);
+	unsigned int cpu = dev->cpu, other = cpu ^ 1;
+	bool pair = cpu_online(other);
+	unsigned int us = 0;
+	int entered = LPM_C1;
+
+	if (atomic_read(&pxa988_c2_disabled))
+		goto done;
+
+	/* CPU1 may also give up, or take too long. */
+	while (cpu == 0 && pair && !pxa988_core_is_off(1)) {
+		if (READ_ONCE(cpu_done[1]) || us++ > PXA988_CORE_OFF_US)
+			goto done;
+		udelay(1);
+	}
+
+	/*
+	 * The core code must not do this: if it fails there, only one core
+	 * falls back to C1 and the other waits here for it.
+	 */
+	tick_broadcast_enable();
+	if (!tick_broadcast_enter()) {
+		entered = pxa988_enter_lpm(cpu, index, false);
+		tick_broadcast_exit();
+	}
+
+done:
+	WRITE_ONCE(cpu_done[cpu], true);
+	if (pair) {
+		/*
+		 * Both must be up before either leaves. A wake request sent
+		 * before the core is really off is ignored, so repeat it.
+		 */
+		if (!READ_ONCE(cpu_done[other]))
+			smp_send_reschedule(other);
+		for (us = 1; !READ_ONCE(cpu_done[other]); us++) {
+			if (us % PXA988_REPOKE_US == 0)
+				pxa988_poke_core(other);
+			if (us == USEC_PER_SEC)
+				pr_err("pxa988-pm: CPU%u does not wake up\n",
+				       other);
+			udelay(1);
+		}
+		cpuidle_coupled_parallel_barrier(dev, &pxa988_exit_barrier);
+	}
+	WRITE_ONCE(cpu_done[cpu], false);
+
+	return entered;
 }
 
-static int pxa988_enter_s2idle(struct cpuidle_device *dev,
-			       struct cpuidle_driver *drv, int index)
+/*
+ * s2idle does not go through the coupled framework. CPU1 powers down on its
+ * own; CPU0 goes back to the idle loop until that has happened.
+ */
+static __cpuidle int pxa988_enter_s2idle(struct cpuidle_device *dev,
+					 struct cpuidle_driver *drv, int index)
 {
-	return pxa988_enter_lpm_idle(dev->cpu, (enum pxa988_lpm_state)index,
-				     true);
+	unsigned int cpu = dev->cpu, us = 0;
+
+	while (cpu == 0 && cpu_online(1) && !pxa988_core_is_off(1)) {
+		if (us++ > PXA988_CORE_OFF_US)
+			return LPM_C1;
+		udelay(1);
+	}
+
+	return pxa988_enter_lpm(cpu, index, true);
 }
 
 static struct cpuidle_driver pxa988_cpuidle_driver = {
@@ -673,20 +773,23 @@ static struct cpuidle_driver pxa988_cpuidle_driver = {
 			.name			= "C1",
 			.desc			= "ARM Cortex-A9 WFI",
 		},
+		/* Latencies of the coupled states are the vendor 3.4 ones */
 		[LPM_C2] = {
 			.enter			= pxa988_enter_idle,
-			.exit_latency		= 350,
-			.target_residency	= 700,
-			.flags			= CPUIDLE_FLAG_TIMER_STOP,
+			.exit_latency		= 450,
+			.target_residency	= 900,
+			.flags			= CPUIDLE_FLAG_COUPLED |
+						  CPUIDLE_FLAG_RCU_IDLE,
 			.name			= "C2",
-			.desc			= "Core + L1 power down",
+			.desc			= "Cores + SCU power down",
 		},
 		[LPM_D1P] = {
 			.enter			= pxa988_enter_idle,
 			.enter_s2idle		= pxa988_enter_s2idle,
 			.exit_latency		= 500,
 			.target_residency	= 1000,
-			.flags			= CPUIDLE_FLAG_TIMER_STOP,
+			.flags			= CPUIDLE_FLAG_COUPLED |
+						  CPUIDLE_FLAG_RCU_IDLE,
 			.name			= "D1p",
 			.desc			= "AP subsystem idle (AXI off)",
 		},
@@ -695,12 +798,60 @@ static struct cpuidle_driver pxa988_cpuidle_driver = {
 			.enter_s2idle		= pxa988_enter_s2idle,
 			.exit_latency		= 600,
 			.target_residency	= 1200,
-			.flags			= CPUIDLE_FLAG_TIMER_STOP,
+			.flags			= CPUIDLE_FLAG_COUPLED |
+						  CPUIDLE_FLAG_RCU_IDLE,
 			.name			= "D1",
 			.desc			= "Chip idle (AXI/DDR/APB off)",
 		},
 	},
 	.state_count = 4,
+};
+
+/* Hide the states above @max from the governors, and from s2idle. */
+static void pxa988_limit_idle(int max)
+{
+	int i;
+
+	for (i = LPM_C2; i < pxa988_cpuidle_driver.state_count; i++)
+		cpuidle_driver_state_disabled(&pxa988_cpuidle_driver, i,
+					      i > max);
+}
+
+/* Maximum runtime cpuidle state (0=C1, 1=C2, 2=D1p, 3=D1). */
+static int pxa988_max_lpm = LPM_C1;
+static bool idle_registered;
+
+static int pxa988_set_max_lpm(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_uint_minmax(val, kp, LPM_C1, LPM_D1);
+
+	if (!ret && idle_registered)
+		pxa988_limit_idle(pxa988_max_lpm);
+
+	return ret;
+}
+
+static const struct kernel_param_ops pxa988_max_lpm_ops = {
+	.set = pxa988_set_max_lpm,
+	.get = param_get_int,
+};
+module_param_cb(max_lpm, &pxa988_max_lpm_ops, &pxa988_max_lpm, 0644);
+
+/* s2idle always uses the deepest state, whatever max_lpm says. */
+static int pxa988_s2idle_prepare_late(void)
+{
+	pxa988_limit_idle(LPM_D1);
+	return 0;
+}
+
+static void pxa988_s2idle_restore_early(void)
+{
+	pxa988_limit_idle(pxa988_max_lpm);
+}
+
+static const struct platform_s2idle_ops pxa988_s2idle_ops = {
+	.prepare_late	= pxa988_s2idle_prepare_late,
+	.restore_early	= pxa988_s2idle_restore_early,
 };
 #endif /* CONFIG_CPU_IDLE */
 
@@ -760,32 +911,6 @@ static const struct platform_suspend_ops pxa988_pm_ops = {
 	.enter	= pxa988_pm_enter,
 };
 #endif /* CONFIG_PM_SLEEP */
-
-#ifdef CONFIG_SMP
-/*
- * On PXA988/PXA986 A0, GIC SGIs cannot wake a core powered down in C2 because
- * PMUA_GIC_IRQ_GLOBAL_MASK is set. Mirror the vendor APMU_COREn_WAKEUP_CTL
- * poke strictly AFTER GIC_DIST_SOFTINT is written (GIC-first, APMU-second)
- * so there is no race window with the GIC_DIST_PENDING_SET check before WFI.
- */
-static void pxa988_ipi_wakeup(const struct cpumask *mask)
-{
-	unsigned int val = 0;
-	int targ_cpu;
-
-	if (!apmu_base)
-		return;
-
-	for_each_cpu(targ_cpu, mask)
-		val |= APMU_WAKEUP_CORE(targ_cpu);
-
-	if (val) {
-		dsb(sy);
-		writel_relaxed(val, apmu_base +
-			       APMU_COREn_WAKEUP_CTL(raw_smp_processor_id()));
-	}
-}
-#endif
 
 static int __init pxa988_pm_init(void)
 {
@@ -911,8 +1036,13 @@ static int __init pxa988_pm_init(void)
 #endif
 
 #ifdef CONFIG_CPU_IDLE
-	if (cpuidle_register(&pxa988_cpuidle_driver, NULL))
+	if (cpuidle_register(&pxa988_cpuidle_driver, cpu_possible_mask)) {
 		pr_warn("pxa988-pm: failed to register cpuidle driver\n");
+	} else {
+		idle_registered = true;
+		pxa988_limit_idle(pxa988_max_lpm);
+		s2idle_set_ops(&pxa988_s2idle_ops);
+	}
 #endif
 
 	pr_info("pxa988-pm: initialized C1/C2/D1p/D1 idle + s2idle/standby/mem\n");
