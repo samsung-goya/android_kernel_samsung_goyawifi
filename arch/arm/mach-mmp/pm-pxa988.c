@@ -80,6 +80,10 @@
 #define APBC_TWSI1_CLK_RST		0x060
 #define APBC_FNCLK_EN			BIT(1)
 
+/* TWSI2 (PMIC bus) status register */
+#define TWSI_ISR			0x18
+#define TWSI_ISR_UB			BIT(2)
+
 /* MPMU register offsets (base 0xd4050000) */
 #define MPMU_APCR			0x1000
 #define MPMU_AWUCRS			0x1048
@@ -146,6 +150,7 @@ extern u32 pxa988_l2x0_regs_phys;
 static void __iomem *apmu_base;
 static void __iomem *apbc_base;
 static void __iomem *mpmu_base;
+static void __iomem *twsi2_base;
 static void __iomem *scu_base;
 static void __iomem *gic_dist_base;
 static void __iomem *edge_wake_base;
@@ -332,6 +337,13 @@ static bool pxa988_can_enter_d1p(void)
 static bool pxa988_can_enter_d1(void)
 {
 	if (!pxa988_can_enter_d1p())
+		return false;
+
+	/*
+	 * D1 stops the APB clocks. The TWSI2 clock is always on, so look for a
+	 * transfer instead: cutting one short wedges the PMIC bus.
+	 */
+	if (twsi2_base && readl_relaxed(twsi2_base + TWSI_ISR) & TWSI_ISR_UB)
 		return false;
 
 	if (!apbc_base)
@@ -937,6 +949,12 @@ static int __init pxa988_pm_init(void)
 	np = of_find_compatible_node(NULL, NULL, "marvell,pxa988-mpmu");
 	if (np) {
 		mpmu_base = of_iomap(np, 0);
+		of_node_put(np);
+	}
+
+	np = of_find_node_by_path("i2c2");
+	if (np) {
+		twsi2_base = of_iomap(np, 0);
 		of_node_put(np);
 	}
 
