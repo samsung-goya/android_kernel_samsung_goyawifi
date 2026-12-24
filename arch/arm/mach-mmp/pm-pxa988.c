@@ -484,22 +484,26 @@ static int notrace pxa988_powerdown_finisher(unsigned long arg)
 	 */
 	v7_exit_coherency_flush(louis);
 
-	if (scu)
-		scu_power_mode(scu, SCU_PM_POWEROFF);
+	/*
+	 * The macro changes the condition flags without telling the compiler.
+	 * Do not let a test made before it be used after it.
+	 */
+	asm volatile("" : : : "cc");
+
+	scu_power_mode(scu, SCU_PM_POWEROFF);
 
 	/*
 	 * PXA988 erratum: core can enter C2 even if a local SGI/PPI is already
 	 * pending in GIC_DIST_PENDING_SET; abort WFI if so.
 	 */
-	if (gicd && readl_relaxed(gicd + GIC_DIST_PENDING_SET))
+	if (readl_relaxed(gicd + GIC_DIST_PENDING_SET))
 		goto abort;
 
 	cpu_do_idle();
 
 abort:
 	/* WFI aborted without power-down: restore SCU, coherency & D-cache. */
-	if (scu)
-		scu_power_mode(scu, SCU_PM_NORMAL);
+	scu_power_mode(scu, SCU_PM_NORMAL);
 
 	asm volatile(
 		"mrc	p15, 0, %0, c1, c0, 1\n"
@@ -786,8 +790,8 @@ static int __init pxa988_pm_init(void)
 		of_node_put(np);
 	}
 
-	if (!apmu_base || !mpmu_base) {
-		pr_err("pxa988-pm: missing APMU or MPMU base\n");
+	if (!apmu_base || !mpmu_base || !scu_base || !gic_dist_base) {
+		pr_err("pxa988-pm: missing APMU, MPMU, SCU or GIC base\n");
 		return -ENODEV;
 	}
 
