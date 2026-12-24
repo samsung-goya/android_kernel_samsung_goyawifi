@@ -524,7 +524,6 @@ static int pxa988_enter_lpm_idle(unsigned int cpu, enum pxa988_lpm_state req,
 				 bool is_s2idle)
 {
 	enum pxa988_lpm_state target = LPM_C2;
-	bool last_man = false;
 	int other = cpu ^ 1;
 	unsigned long flags;
 
@@ -555,7 +554,6 @@ static int pxa988_enter_lpm_idle(unsigned int cpu, enum pxa988_lpm_state req,
 			target = LPM_D1P;
 
 		if (target >= LPM_D1P) {
-			last_man = true;
 			cluster_entered_state = target;
 			pxa988_l2_retained = 1;
 			pxa988_clean_var(&pxa988_l2_retained, sizeof(u32));
@@ -584,10 +582,9 @@ static int pxa988_enter_lpm_idle(unsigned int cpu, enum pxa988_lpm_state req,
 		pxa988_disarm_mfpr_edge_wake();
 		pxa988_wakeupgen_set_edge_wake(false);
 		cluster_entered_state = LPM_C1;
-		if (!gic_dist_base || !(readl_relaxed(gic_dist_base + GIC_DIST_CTRL) & 1))
+		/* The other core may be running on a GIC that kept its state. */
+		if (!(readl_relaxed(gic_dist_base + GIC_DIST_CTRL) & 1))
 			cpu_cluster_pm_exit();
-	} else if (last_man) {
-		cpu_cluster_pm_exit();
 	}
 	raw_spin_unlock_irqrestore(&pxa988_lpm_lock, flags);
 
