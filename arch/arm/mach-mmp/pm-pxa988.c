@@ -27,6 +27,7 @@
 #include <asm/proc-fns.h>
 #include <asm/smp_scu.h>
 #include <asm/suspend.h>
+#include <asm/tlbflush.h>
 
 /* APMU register offsets (base 0xd4282800) */
 #define APMU_DSI1_CLK_RES_CTRL		0x044
@@ -518,6 +519,11 @@ abort:
 		"mcr	p15, 0, %0, c1, c0, 0\n"
 		"isb\n"
 		: "=&r" (v) : : "cc");
+
+	/* Maintenance broadcast by the other core was missed until now. */
+	asm volatile("mcr p15, 0, %0, c7, c5, 0" : : "r" (0));	/* ICIALLU */
+	local_flush_bp_all();
+	local_flush_tlb_all();
 
 	return 1;
 }
