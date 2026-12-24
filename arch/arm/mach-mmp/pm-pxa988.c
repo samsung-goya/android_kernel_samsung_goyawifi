@@ -187,9 +187,9 @@ static void pxa988_c2_nop(void *info)
 
 void pxa988_c2_disable(void)
 {
-	if (atomic_inc_return(&pxa988_c2_disabled) == 1 &&
-	    num_online_cpus() > 1)
-		smp_call_function(pxa988_c2_nop, NULL, 1);
+	atomic_inc(&pxa988_c2_disabled);
+	/* Always: an earlier caller may not have got this far yet. */
+	smp_call_function(pxa988_c2_nop, NULL, 1);
 }
 EXPORT_SYMBOL_GPL(pxa988_c2_disable);
 
