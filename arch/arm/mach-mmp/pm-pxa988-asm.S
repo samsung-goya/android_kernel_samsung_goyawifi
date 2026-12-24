@@ -16,6 +16,7 @@
 #define SCU_CTRL		(SCU_PHYS_BASE + 0x00)
 #define SCU_CPU_STATUS		(SCU_PHYS_BASE + 0x08)
 #define SCU_INVALIDATE		(SCU_PHYS_BASE + 0x0c)
+#define SCU_DIAG_CTRL		(SCU_PHYS_BASE + 0x30)
 
 	.data
 	.align 2
@@ -66,6 +67,12 @@ ENTRY(pxa988_cpu_resume)
 	tst	r3, #1
 	bne	scu_on
 
+#ifdef CONFIG_ARM_ERRATA_764369
+	ldr	r5, =SCU_DIAG_CTRL
+	ldr	r4, [r5]
+	orr	r4, r4, #1
+	str	r4, [r5]
+#endif
 	orr	r3, r3, #0x21
 	str	r3, [r2]
 	mov	r4, #0xff
