@@ -574,7 +574,7 @@ static int pxa988_enter_lpm_idle(unsigned int cpu, enum pxa988_lpm_state req,
 
 	raw_spin_lock_irqsave(&pxa988_lpm_lock, flags);
 	cpu_req_state[cpu] = LPM_C1;
-	pxa988_clr_lpm_regs(cpu, cluster_entered_state >= LPM_D1P);
+	pxa988_clr_lpm_regs(cpu, false);
 
 	if (cluster_entered_state >= LPM_D1P) {
 		if (cluster_entered_state == LPM_D1)
