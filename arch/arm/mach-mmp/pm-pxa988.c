@@ -369,7 +369,6 @@ static void pxa988_set_lpm_regs(unsigned int cpu, enum pxa988_lpm_state state)
 		apcr |= PXA988_PMUM_AXISD;
 		mp_cfg |= PMUA_MP_IDLE | PMUA_MP_POWER_DOWN |
 			  PMUA_MP_SCU_SRAM_POWER_DOWN | PMUA_MP_MASK_CLK_OFF;
-		pxa988_wakeupgen_set_edge_wake(true);
 		fallthrough;
 	case LPM_C2:
 		core_cfg |= PMUA_CORE_IDLE | PMUA_CORE_POWER_DOWN |
@@ -382,6 +381,10 @@ static void pxa988_set_lpm_regs(unsigned int cpu, enum pxa988_lpm_state state)
 	writel_relaxed(core_cfg, core_idle_reg[cpu]);
 	writel_relaxed(apcr, mpmu_base + MPMU_APCR);
 	writel_relaxed(mp_cfg, mp_cfg_reg[cpu]);
+
+	/* This changes APCR too. */
+	if (state >= LPM_D1P)
+		pxa988_wakeupgen_set_edge_wake(true);
 
 	pxa988_core_gic_mask(cpu, true);
 	pxa988_core_icu_mask(cpu, true);
