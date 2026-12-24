@@ -2,6 +2,7 @@
 #ifndef __LINUX_SOC_MMP_PXA988_PM_H
 #define __LINUX_SOC_MMP_PXA988_PM_H
 
+#include <linux/spinlock_types.h>
 #include <linux/types.h>
 
 /* MPMU APCR (0x1000) bits */
@@ -51,6 +52,9 @@
 #define PXA988_PMUM_WAKEUP0		BIT(0)
 
 #if IS_ENABLED(CONFIG_MACH_PXA988_DT)
+/* Protects MPMU APCR and AWUCRM */
+extern raw_spinlock_t pxa988_mpmu_lock;
+
 void pxa988_wakeupgen_set_edge_wake(bool enable);
 void __iomem *pxa988_wakeupgen_get_base(void);
 void pxa988_wakeupgen_set_mpmu(void __iomem *mpmu_base);

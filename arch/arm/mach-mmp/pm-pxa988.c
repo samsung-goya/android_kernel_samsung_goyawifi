@@ -342,6 +342,17 @@ static void pxa988_core_icu_mask(unsigned int cpu, bool mask)
 	writel_relaxed(val, icu + icu_gbl_mask_off[cpu]);
 }
 
+static void pxa988_update_apcr(u32 clear, u32 set)
+{
+	unsigned long flags;
+	u32 val;
+
+	raw_spin_lock_irqsave(&pxa988_mpmu_lock, flags);
+	val = readl_relaxed(mpmu_base + MPMU_APCR);
+	writel_relaxed((val & ~clear) | set, mpmu_base + MPMU_APCR);
+	raw_spin_unlock_irqrestore(&pxa988_mpmu_lock, flags);
+}
+
 static void pxa988_set_lpm_regs(unsigned int cpu, enum pxa988_lpm_state state)
 {
 	u32 core_cfg, mp_cfg, apcr;
@@ -349,7 +360,7 @@ static void pxa988_set_lpm_regs(unsigned int cpu, enum pxa988_lpm_state state)
 
 	core_cfg = readl_relaxed(core_idle_reg[cpu]);
 	mp_cfg = readl_relaxed(mp_cfg_reg[cpu]);
-	apcr = readl_relaxed(mpmu_base + MPMU_APCR);
+	apcr = 0;
 
 	switch (state) {
 	case LPM_D2_UDR:
@@ -380,7 +391,8 @@ static void pxa988_set_lpm_regs(unsigned int cpu, enum pxa988_lpm_state state)
 	}
 
 	writel_relaxed(core_cfg, core_idle_reg[cpu]);
-	writel_relaxed(apcr, mpmu_base + MPMU_APCR);
+	if (apcr)
+		pxa988_update_apcr(0, apcr);
 	writel_relaxed(mp_cfg, mp_cfg_reg[cpu]);
 
 	/* This changes APCR too. */
@@ -393,7 +405,7 @@ static void pxa988_set_lpm_regs(unsigned int cpu, enum pxa988_lpm_state state)
 
 static void pxa988_clr_lpm_regs(unsigned int cpu, bool clr_cluster)
 {
-	u32 core_cfg, mp_cfg, apcr;
+	u32 core_cfg, mp_cfg;
 	int i;
 
 	pxa988_core_gic_mask(cpu, false);
@@ -422,27 +434,33 @@ static void pxa988_clr_lpm_regs(unsigned int cpu, bool clr_cluster)
 		writel_relaxed(mp_cfg, mp_cfg_reg[cpu]);
 	}
 
-	apcr = readl_relaxed(mpmu_base + MPMU_APCR);
-	apcr &= ~(PXA988_PMUM_DDRCORSD | PXA988_PMUM_APBSD |
-		  PXA988_PMUM_AXISD | PXA988_PMUM_VCTCXOSD |
-		  PXA988_PMUM_STBYEN | PXA988_PMUM_SLPEN);
-	writel_relaxed(apcr, mpmu_base + MPMU_APCR);
+	pxa988_update_apcr(PXA988_PMUM_DDRCORSD | PXA988_PMUM_APBSD |
+			   PXA988_PMUM_AXISD | PXA988_PMUM_VCTCXOSD |
+			   PXA988_PMUM_STBYEN | PXA988_PMUM_SLPEN, 0);
 }
 
 static void pxa988_save_wakeup_sources(void)
 {
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&pxa988_mpmu_lock, flags);
 	saved_awucrm = readl_relaxed(mpmu_base + MPMU_AWUCRM);
 	saved_apcr = readl_relaxed(mpmu_base + MPMU_APCR);
 	writel_relaxed(saved_awucrm | PXA988_AP_WAKEUP_SOURCES,
 		       mpmu_base + MPMU_AWUCRM);
 	writel_relaxed(saved_apcr & ~PXA988_ALL_WAKEUP_PORTS,
 		       mpmu_base + MPMU_APCR);
+	raw_spin_unlock_irqrestore(&pxa988_mpmu_lock, flags);
 }
 
 static void pxa988_restore_wakeup_sources(void)
 {
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&pxa988_mpmu_lock, flags);
 	writel_relaxed(saved_awucrm, mpmu_base + MPMU_AWUCRM);
 	writel_relaxed(saved_apcr, mpmu_base + MPMU_APCR);
+	raw_spin_unlock_irqrestore(&pxa988_mpmu_lock, flags);
 }
 
 static void pxa988_log_wakeup_source(void)

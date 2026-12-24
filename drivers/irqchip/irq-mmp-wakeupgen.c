@@ -58,6 +58,8 @@ struct pxa988_wakeupgen {
 
 static struct pxa988_wakeupgen wakeupgen_data;
 
+DEFINE_RAW_SPINLOCK(pxa988_mpmu_lock);
+
 static void pxa988_wakeupgen_update_mpmu(struct pxa988_wakeupgen *wg,
 					   u32 hwirq, bool on)
 {
@@ -104,6 +106,8 @@ static void pxa988_wakeupgen_update_mpmu(struct pxa988_wakeupgen *wg,
 		return;
 	}
 
+	raw_spin_lock(&pxa988_mpmu_lock);
+
 	if (awucrm) {
 		val = readl_relaxed(wg->mpmu_base + MPMU_AWUCRM_OFFSET);
 		if (on)
@@ -121,6 +125,8 @@ static void pxa988_wakeupgen_update_mpmu(struct pxa988_wakeupgen *wg,
 			val |= slpwp;
 		writel_relaxed(val, wg->mpmu_base + MPMU_APCR_OFFSET);
 	}
+
+	raw_spin_unlock(&pxa988_mpmu_lock);
 }
 
 void pxa988_wakeupgen_set_edge_wake(bool enable)
