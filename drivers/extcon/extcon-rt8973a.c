@@ -21,6 +21,9 @@
 #include "extcon-rt8973a.h"
 
 #define	DELAY_MS_DEFAULT		20000	/* unit: millisecond */
+#define DELAY_MS_RECHECK		1000	/* unit: millisecond */
+#define DELAY_MS_DEBOUNCE		200	/* unit: millisecond */
+#define RT8973A_DCD_RETRIES		2
 
 struct muic_irq {
 	unsigned int irq;
@@ -46,11 +49,12 @@ struct rt8973a_muic_info {
 	struct muic_irq *muic_irqs;
 	unsigned int num_muic_irqs;
 	int irq;
-	bool irq_attach;
-	bool irq_detach;
+	bool irq_dcd_timeout;
 	bool irq_ovp;
 	bool irq_otp;
 	struct work_struct irq_work;
+	int cable_type;
+	int retries;
 
 	struct reg_data *reg_data;
 	unsigned int num_reg_data;
@@ -93,14 +97,6 @@ static const unsigned int rt8973a_extcon_cable[] = {
 	EXTCON_CHG_USB_DCP,
 	EXTCON_JIG,
 	EXTCON_NONE,
-};
-
-/* Define OVP (Over Voltage Protection), OTP (Over Temperature Protection) */
-enum rt8973a_event_type {
-	RT8973A_EVENT_ATTACH = 1,
-	RT8973A_EVENT_DETACH,
-	RT8973A_EVENT_OVP,
-	RT8973A_EVENT_OTP,
 };
 
 /* Define supported accessory type */
@@ -292,38 +288,12 @@ static int rt8973a_muic_get_cable_type(struct rt8973a_muic_info *info)
 	return cable_type;
 }
 
-static int rt8973a_muic_cable_handler(struct rt8973a_muic_info *info,
-					enum rt8973a_event_type event)
+static int rt8973a_muic_set_cable(struct rt8973a_muic_info *info,
+				  int cable_type, bool attached)
 {
-	static unsigned int prev_cable_type;
 	unsigned int con_sw = DM_DP_SWITCH_UART;
-	int ret, cable_type;
 	unsigned int id;
-	bool attached = false;
-
-	switch (event) {
-	case RT8973A_EVENT_ATTACH:
-		cable_type = rt8973a_muic_get_cable_type(info);
-		attached = true;
-		break;
-	case RT8973A_EVENT_DETACH:
-		cable_type = prev_cable_type;
-		attached = false;
-		break;
-	case RT8973A_EVENT_OVP:
-	case RT8973A_EVENT_OTP:
-		dev_warn(info->dev,
-			"happen Over %s issue. Need to disconnect all cables\n",
-			event == RT8973A_EVENT_OVP ? "Voltage" : "Temperature");
-		cable_type = prev_cable_type;
-		attached = false;
-		break;
-	default:
-		dev_err(info->dev,
-			"Cannot handle this event (event:%d)\n", event);
-		return -EINVAL;
-	}
-	prev_cable_type = cable_type;
+	int ret;
 
 	switch (cable_type) {
 	case RT8973A_MUIC_ADC_OTG:
@@ -403,6 +373,53 @@ static int rt8973a_muic_cable_handler(struct rt8973a_muic_info *info,
 	return 0;
 }
 
+/*
+ * Bring the state in line with the cable that is connected now. Which interrupt
+ * came does not matter, as several of them can come at once.
+ */
+static int rt8973a_muic_update_cable(struct rt8973a_muic_info *info)
+{
+	int cable_type, ret;
+
+	cable_type = rt8973a_muic_get_cable_type(info);
+	if (cable_type < 0)
+		return cable_type;
+
+	if (cable_type == info->cable_type)
+		return 0;
+
+	ret = rt8973a_muic_set_cable(info, info->cable_type, false);
+	if (ret < 0)
+		return ret;
+
+	dev_dbg(info->dev, "cable 0x%x -> 0x%x\n", info->cable_type, cable_type);
+	info->cable_type = cable_type;
+
+	return rt8973a_muic_set_cable(info, cable_type, true);
+}
+
+/* Let the chip find out the type of the charger once more */
+static void rt8973a_muic_redetect(struct rt8973a_muic_info *info)
+{
+	unsigned int mask = RT8973A_REG_CONTROL1_USB_CHD_EN_MASK |
+			    RT8973A_REG_CONTROL1_CHGTYP_MASK;
+
+	regmap_clear_bits(info->regmap, RT8973A_REG_CONTROL1, mask);
+	usleep_range(1000, 2000);
+	regmap_set_bits(info->regmap, RT8973A_REG_CONTROL1, mask);
+}
+
+static int rt8973a_muic_fault(struct rt8973a_muic_info *info, const char *name)
+{
+	int cable_type = info->cable_type;
+
+	dev_warn(info->dev,
+		 "happen Over %s issue. Need to disconnect all cables\n", name);
+	info->cable_type = RT8973A_MUIC_ADC_OPEN;
+
+	return rt8973a_muic_set_cable(info, cable_type, false);
+}
+
 static void rt8973a_muic_irq_work(struct work_struct *work)
 {
 	struct rt8973a_muic_info *info = container_of(work,
@@ -414,25 +431,14 @@ static void rt8973a_muic_irq_work(struct work_struct *work)
 
 	mutex_lock(&info->mutex);
 
-	/* Detect attached or detached cables */
-	if (info->irq_attach) {
-		ret = rt8973a_muic_cable_handler(info, RT8973A_EVENT_ATTACH);
-		info->irq_attach = false;
-	}
-
-	if (info->irq_detach) {
-		ret = rt8973a_muic_cable_handler(info, RT8973A_EVENT_DETACH);
-		info->irq_detach = false;
-	}
-
 	if (info->irq_ovp) {
-		ret = rt8973a_muic_cable_handler(info, RT8973A_EVENT_OVP);
 		info->irq_ovp = false;
+		ret = rt8973a_muic_fault(info, "Voltage");
 	}
 
 	if (info->irq_otp) {
-		ret = rt8973a_muic_cable_handler(info, RT8973A_EVENT_OTP);
 		info->irq_otp = false;
+		ret = rt8973a_muic_fault(info, "Temperature");
 	}
 
 	if (ret < 0)
@@ -452,19 +458,23 @@ static irqreturn_t rt8973a_muic_irq_handler(int irq, void *data)
 
 	switch (irq_type) {
 	case RT8973A_INT1_ATTACH:
-		info->irq_attach = true;
-		break;
 	case RT8973A_INT1_DETACH:
-		info->irq_detach = true;
-		break;
+	case RT8973A_INT1_CHGDET:
+	case RT8973A_INT1_DCD_T:
+		if (irq_type == RT8973A_INT1_DCD_T)
+			info->irq_dcd_timeout = true;
+		/* More interrupts may follow, so wait for them */
+		if (info->edev)
+			mod_delayed_work(system_power_efficient_wq,
+					 &info->wq_detcable,
+					 msecs_to_jiffies(DELAY_MS_DEBOUNCE));
+		return IRQ_HANDLED;
 	case RT8973A_INT1_OVP:
 		info->irq_ovp = true;
 		break;
 	case RT8973A_INT1_OTP:
 		info->irq_otp = true;
 		break;
-	case RT8973A_INT1_CHGDET:
-	case RT8973A_INT1_DCD_T:
 	case RT8973A_INT1_CONNECT:
 	case RT8973A_INT1_ADC_CHG:
 	case RT8973A_INT2_UVLO:
@@ -492,7 +502,30 @@ static void rt8973a_muic_detect_cable_wq(struct work_struct *work)
 	int ret;
 
 	/* Notify the state of connector cable or not  */
-	ret = rt8973a_muic_cable_handler(info, RT8973A_EVENT_ATTACH);
+	mutex_lock(&info->mutex);
+
+	/*
+	 * The data lines had no contact in time, for example because the plug
+	 * went in slowly. A charger then looks like a USB port, so try again
+	 * before the lines are used for USB.
+	 */
+	if (info->irq_dcd_timeout && info->retries < RT8973A_DCD_RETRIES) {
+		info->irq_dcd_timeout = false;
+		info->retries++;
+		dev_dbg(info->dev, "no data contact, try %d\n", info->retries);
+		rt8973a_muic_redetect(info);
+		mod_delayed_work(system_power_efficient_wq, &info->wq_detcable,
+				 msecs_to_jiffies(DELAY_MS_RECHECK));
+		mutex_unlock(&info->mutex);
+		return;
+	}
+	info->irq_dcd_timeout = false;
+
+	ret = rt8973a_muic_update_cable(info);
+	if (info->cable_type == RT8973A_MUIC_ADC_OPEN)
+		info->retries = 0;
+	mutex_unlock(&info->mutex);
+
 	if (ret < 0)
 		dev_warn(info->dev, "failed to detect cable state\n");
 }
@@ -573,6 +606,8 @@ static int rt8973a_muic_i2c_probe(struct i2c_client *i2c)
 	mutex_init(&info->mutex);
 
 	INIT_WORK(&info->irq_work, rt8973a_muic_irq_work);
+	INIT_DELAYED_WORK(&info->wq_detcable, rt8973a_muic_detect_cable_wq);
+	info->cable_type = RT8973A_MUIC_ADC_OPEN;
 
 	info->regmap = devm_regmap_init_i2c(i2c, &rt8973a_muic_regmap_config);
 	if (IS_ERR(info->regmap)) {
@@ -635,12 +670,14 @@ static int rt8973a_muic_i2c_probe(struct i2c_client *i2c)
 	 * After completing the booting of platform, the extcon provider
 	 * driver should notify cable state to upper layer.
 	 */
-	INIT_DELAYED_WORK(&info->wq_detcable, rt8973a_muic_detect_cable_wq);
 	queue_delayed_work(system_power_efficient_wq, &info->wq_detcable,
 			msecs_to_jiffies(DELAY_MS_DEFAULT));
 
 	/* Initialize RT8973A device and print vendor id and version id */
 	rt8973a_init_dev_type(info);
+
+	/* The result from before a reboot may be wrong */
+	rt8973a_muic_redetect(info);
 
 	return 0;
 }
