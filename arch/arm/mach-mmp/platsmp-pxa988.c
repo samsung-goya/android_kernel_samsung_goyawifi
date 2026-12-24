@@ -30,11 +30,24 @@ static void __iomem *scu_base;
 static void __iomem *apmu_base;
 static void __iomem *ciu_base;
 
+static void pxa988_set_core_reset(unsigned int cpu, bool reset)
+{
+	u32 mask = PXA988_CPU_CORE_RST(cpu) | PXA988_CPU_DBG_RST(cpu) |
+		   PXA988_CPU_WDOG_RST(cpu);
+	unsigned long flags;
+	u32 val;
+
+	raw_spin_lock_irqsave(&pxa988_cc2_lock, flags);
+	val = readl_relaxed(apmu_base + APMU_CC2_AP);
+	val = reset ? val | mask : val & ~mask;
+	writel_relaxed(val, apmu_base + APMU_CC2_AP);
+	raw_spin_unlock_irqrestore(&pxa988_cc2_lock, flags);
+}
+
 #ifdef CONFIG_HOTPLUG_CPU
 static int pxa988_cpu_kill(unsigned int cpu)
 {
 	unsigned int retries = 1000;
-	u32 val;
 
 	if (!scu_base || !apmu_base)
 		return 0;
@@ -46,11 +59,7 @@ static int pxa988_cpu_kill(unsigned int cpu)
 		udelay(10);
 	}
 
-	val = readl_relaxed(apmu_base + APMU_CC2_AP);
-	val |= PXA988_CPU_CORE_RST(cpu) |
-	       PXA988_CPU_DBG_RST(cpu) |
-	       PXA988_CPU_WDOG_RST(cpu);
-	writel_relaxed(val, apmu_base + APMU_CC2_AP);
+	pxa988_set_core_reset(cpu, true);
 
 	return 1;
 }
@@ -90,8 +99,6 @@ static void __init pxa988_smp_prepare_cpus(unsigned int max_cpus)
 
 static int pxa988_boot_secondary(unsigned int cpu, struct task_struct *idle)
 {
-	u32 val;
-
 	if (!apmu_base || !ciu_base)
 		return -ENODEV;
 
@@ -109,11 +116,7 @@ static int pxa988_boot_secondary(unsigned int cpu, struct task_struct *idle)
 	dsb(sy);
 
 	/* Release secondary core from reset (PXA988 4-bit stride) */
-	val = readl_relaxed(apmu_base + APMU_CC2_AP);
-	val &= ~(PXA988_CPU_CORE_RST(cpu) |
-		 PXA988_CPU_DBG_RST(cpu) |
-		 PXA988_CPU_WDOG_RST(cpu));
-	writel_relaxed(val, apmu_base + APMU_CC2_AP);
+	pxa988_set_core_reset(cpu, false);
 	dsb(sy);
 
 	/* Wake secondary core via APMU wakeup control + IPI + SEV */

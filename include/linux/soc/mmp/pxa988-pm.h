@@ -54,6 +54,8 @@
 #if IS_ENABLED(CONFIG_MACH_PXA988_DT)
 /* Protects MPMU APCR and AWUCRM */
 extern raw_spinlock_t pxa988_mpmu_lock;
+/* Protects APMU CC2_AP: core resets and the CPU peripheral clock divider */
+extern raw_spinlock_t pxa988_cc2_lock;
 
 void pxa988_wakeupgen_set_edge_wake(bool enable);
 void __iomem *pxa988_wakeupgen_get_base(void);

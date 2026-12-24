@@ -109,6 +109,7 @@ struct pxa988_cpu_clk {
 
 /* Serializes AP-CP frequency change handshake across CPU and DDR clocks. */
 static DEFINE_SPINLOCK(pxa988_fc_lock);
+DEFINE_RAW_SPINLOCK(pxa988_cc2_lock);
 
 static DEFINE_SPINLOCK(pll1_lock);
 static DEFINE_SPINLOCK(sdh0_lock);
@@ -448,10 +449,12 @@ static int pxa988_cpu_apply_opp(struct pxa988_cpu_clk *cpu,
 	spin_unlock_irqrestore(&pxa988_fccr_lock, fccr_flags);
 
 	/* Keep TWD divider (/8 of cpu_clk) synchronized. */
+	raw_spin_lock(&pxa988_cc2_lock);
 	cc2r = readl_relaxed(cpu->base + APMU_CC2R);
 	cc2r &= ~APMU_CC2R_PERI_DIV_MASK;
 	cc2r |= opp->peri_div & APMU_CC2R_PERI_DIV_MASK;
 	writel_relaxed(cc2r, cpu->base + APMU_CC2R);
+	raw_spin_unlock(&pxa988_cc2_lock);
 
 	/* Program core/L2/PD/BA dividers and trigger core frequency change. */
 	val = readl_relaxed(cpu->base + APMU_CCR);
