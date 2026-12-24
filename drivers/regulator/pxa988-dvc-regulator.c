@@ -50,6 +50,7 @@
 #define DVC_XP_ACT_VL_MASK	GENMASK(6, 4)
 #define DVC_XP_ACT_VCREQ	BIT(7)
 
+#define DVC_APSUB_IDLE_VL_MASK	GENMASK(2, 0)
 #define DVC_APSUB_IDLE_EN	BIT(3)
 #define DVC_APSUB_NUDR_SLP_EN	BIT(11)
 
@@ -251,10 +252,31 @@ static void pxa988_dvc_clear_ap_isr(struct pxa988_dvc *dvc)
 	readl(dvc->base + DVC_ISR);
 }
 
+/*
+ * DDR, GPU and VPU can keep running in C2 (AP LPM) and D1p (APSUB idle), so
+ * those states need the active level too. Sleep levels stay at VL0.
+ */
+static void pxa988_dvc_set_idle_vl(struct pxa988_dvc *dvc, unsigned int vl)
+{
+	u32 val;
+
+	val = readl(dvc->base + DVC_AP);
+	val &= ~(DVC_XP_LPM_VL_MASK | DVC_XP_ACT_VCREQ);
+	val |= vl | DVC_XP_LPM_AVC_EN;
+	writel(val, dvc->base + DVC_AP);
+
+	val = readl(dvc->base + DVC_APSUB);
+	val &= ~DVC_APSUB_IDLE_VL_MASK;
+	val |= vl | DVC_APSUB_IDLE_EN;
+	writel(val, dvc->base + DVC_APSUB);
+}
+
 static int pxa988_dvc_set_ap_vl(struct pxa988_dvc *dvc, unsigned int vl)
 {
 	u32 val, cur_vl;
 	int ret;
+
+	pxa988_dvc_set_idle_vl(dvc, vl);
 
 	cur_vl = (readl(dvc->base + DVC_STATUS) & DVC_STATUS_VL_MASK) >>
 		 DVC_STATUS_VL_SHIFT;
@@ -440,15 +462,10 @@ static int pxa988_dvc_hw_init(struct pxa988_dvc *dvc)
 	writel_relaxed(val, dvc->base + DVC_CP);
 	writel_relaxed(val, dvc->base + DVC_DP);
 
-	/* Enable LPM auto-drop to VL0 for C2/D1p/D1/D2 idle and sleep states. */
-	val = readl_relaxed(dvc->base + DVC_AP);
-	val &= ~DVC_XP_LPM_VL_MASK;
-	val |= DVC_XP_LPM_AVC_EN;
-	writel_relaxed(val, dvc->base + DVC_AP);
-
+	/* Auto-drop to VL0 in D1/D2; pxa988_dvc_set_idle_vl() handles C2/D1p. */
 	val = readl_relaxed(dvc->base + DVC_APSUB);
-	val &= ~(GENMASK(2, 0) | GENMASK(10, 8));
-	val |= DVC_APSUB_IDLE_EN | DVC_APSUB_NUDR_SLP_EN;
+	val &= ~GENMASK(10, 8);
+	val |= DVC_APSUB_NUDR_SLP_EN;
 	writel_relaxed(val, dvc->base + DVC_APSUB);
 
 	val = readl_relaxed(dvc->base + DVC_CHIP);
