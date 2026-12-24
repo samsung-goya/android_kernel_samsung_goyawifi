@@ -102,6 +102,7 @@ struct pxa988_cpu_clk {
 	void __iomem *base;
 	void __iomem *mpmu;
 	void __iomem *ciu;
+	void __iomem *dmcu;
 };
 
 #define to_pxa988_cpu_clk(_hw) container_of(_hw, struct pxa988_cpu_clk, hw)
@@ -578,6 +579,47 @@ static const struct pxa988_ddr_opp pxa988_ddr_opps[] = {
 	},
 };
 
+/* DDR controller: indirect access to its hardware sequence tables */
+#define DMCU_HWTCTRL		0x1c0
+#define DMCU_HWTDAT0		0x1c8
+#define DMCU_HWTDAT1		0x1cc
+#define DMCU_HWT_END		BIT(17)
+
+#define DMCU_PHY_CTRL14		0x24c
+#define PHY_CTRL14_DLL_RESET	BIT(29)
+#define PHY_CTRL14_DLL_UPDATE	BIT(30)
+#define PHY_CTRL14_PHY_SYNC	BIT(31)
+
+static void pxa988_ddr_tbl_write(void __iomem *dmcu, u32 index, u32 reg,
+				 u32 val)
+{
+	writel_relaxed(val, dmcu + DMCU_HWTDAT0);
+	writel_relaxed(reg, dmcu + DMCU_HWTDAT1);
+	writel(index, dmcu + DMCU_HWTCTRL);
+}
+
+/*
+ * The DDR controller runs table 0 when it leaves D1 or a deeper state. Below
+ * 400 MHz the PHY bypasses its DLL; above, the DLL must be reset and updated.
+ */
+static void pxa988_ddr_set_wake_tbl(void __iomem *dmcu, bool dll)
+{
+	u32 i = 0;
+
+	if (!dmcu)
+		return;
+
+	pxa988_ddr_tbl_write(dmcu, i++, 0xc, 0);
+	if (dll) {
+		pxa988_ddr_tbl_write(dmcu, i++, DMCU_PHY_CTRL14,
+				     PHY_CTRL14_DLL_RESET);
+		pxa988_ddr_tbl_write(dmcu, i++, DMCU_PHY_CTRL14,
+				     PHY_CTRL14_DLL_UPDATE);
+	}
+	pxa988_ddr_tbl_write(dmcu, i, DMCU_PHY_CTRL14 | DMCU_HWT_END,
+			     PHY_CTRL14_PHY_SYNC);
+}
+
 static u8 pxa988_ddr_get_parent(struct clk_hw *hw)
 {
 	struct pxa988_cpu_clk *ddr = to_pxa988_cpu_clk(hw);
@@ -751,6 +793,10 @@ static int pxa988_ddr_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
 	val &= ~(APMU_CCR_DDR_FC_REQ | APMU_CCR_BUS_FC_REQ);
 	writel_relaxed(val, ddr->base + APMU_CCR);
 
+	/* Only the pll2p rates (ddr_sel 3) are 400 MHz or more. */
+	if (!ret)
+		pxa988_ddr_set_wake_tbl(ddr->dmcu, opp->ddr_sel == 3);
+
 	pxa988_cpu_clr_aprd_status(ddr->base);
 	spin_unlock_irqrestore(&pxa988_fc_lock, flags);
 	pxa988_c2_enable();
@@ -818,6 +864,7 @@ static void __init pxa988_register_cpu_twd(struct mmp_clk_unit *unit,
 	struct device_node *np;
 	void __iomem *mpmu = NULL;
 	void __iomem *ciu = NULL;
+	void __iomem *dmcu = NULL;
 	const char *twd_parent = "cpu_clk";
 
 	np = of_find_compatible_node(NULL, NULL, "marvell,pxa988-mpmu");
@@ -829,6 +876,12 @@ static void __init pxa988_register_cpu_twd(struct mmp_clk_unit *unit,
 	np = of_find_compatible_node(NULL, NULL, "marvell,pxa988-ciu");
 	if (np) {
 		ciu = of_iomap(np, 0);
+		of_node_put(np);
+	}
+
+	np = of_find_compatible_node(NULL, NULL, "marvell,pxa988-dmcu");
+	if (np) {
+		dmcu = of_iomap(np, 0);
 		of_node_put(np);
 	}
 
@@ -875,11 +928,16 @@ static void __init pxa988_register_cpu_twd(struct mmp_clk_unit *unit,
 		ddr_init.flags = CLK_GET_RATE_NOCACHE;
 		ddr->base = base;
 		ddr->mpmu = mpmu;
+		ddr->dmcu = dmcu;
 		ddr->hw.init = &ddr_init;
-		if (!clk_hw_register(NULL, &ddr->hw))
+		if (!clk_hw_register(NULL, &ddr->hw)) {
 			mmp_clk_add(unit, PXA988_CLK_DDR, ddr->hw.clk);
-		else
+			/* pll2 or pll2p: the DLL sequence is always safe */
+			pxa988_ddr_set_wake_tbl(dmcu,
+						pxa988_ddr_get_parent(&ddr->hw) >= 2);
+		} else {
 			kfree(ddr);
+		}
 	}
 }
 
