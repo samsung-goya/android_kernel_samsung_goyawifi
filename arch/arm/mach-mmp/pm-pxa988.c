@@ -803,6 +803,8 @@ static int __init pxa988_pm_init(void)
 	pxa988_wakeupgen_set_mpmu(mpmu_base);
 
 #ifdef CONFIG_CACHE_L2X0
+	/* Read by pxa988_cpu_resume() with the L2 off. */
+	pxa988_clean_var(&l2x0_saved_regs, sizeof(l2x0_saved_regs));
 	pxa988_l2x0_regs_phys = __pa(&l2x0_saved_regs);
 	pxa988_clean_var(&pxa988_l2x0_regs_phys, sizeof(u32));
 #endif
