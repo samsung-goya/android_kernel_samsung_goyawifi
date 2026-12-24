@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Samsung Galaxy Tab 3 Lite 7.0 Wi-Fi (SM-T110), booted through OP-TEE
+ */
+
+#include "pxa986-samsung-goyawifi.dts"
+#include "pxa988-optee.dtsi"

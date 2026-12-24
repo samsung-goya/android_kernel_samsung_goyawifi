@@ -5,7 +5,8 @@ dtb-$(CONFIG_ARCH_MMP) += \
 	mmp2-brownstone.dtb \
 	mmp2-olpc-xo-1-75.dtb \
 	mmp3-dell-ariel.dtb \
-	pxa986-samsung-goyawifi.dtb
+	pxa986-samsung-goyawifi.dtb \
+	pxa986-samsung-goyawifi-optee.dtb
 dtb-$(CONFIG_ARCH_ORION5X) += \
 	orion5x-kuroboxpro.dtb \
 	orion5x-lacie-d2-network.dtb \

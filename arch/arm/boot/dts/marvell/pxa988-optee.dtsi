@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * PXA988/PXA986 with OP-TEE in the Secure world and Linux in the Non-secure one
+ */
+
+/ {
+	firmware {
+		optee {
+			compatible = "linaro,optee-tz";
+			method = "smc";
+		};
+	};
+
+	/*
+	 * PSCI 0.1 on purpose: 0.2 and later would also take over reboot and
+	 * power-off, which the watchdog and the PMIC handle.
+	 */
+	psci {
+		compatible = "arm,psci";
+		method = "smc";
+		cpu_suspend = <0x84000001>;
+		cpu_off = <0x84000002>;
+		cpu_on = <0x84000003>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		optee@16800000 {
+			reg = <0x16800000 0x00800000>;
+			no-map;
+		};
+	};
+};
