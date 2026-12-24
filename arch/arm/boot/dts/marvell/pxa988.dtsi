@@ -97,6 +97,11 @@
 			      <0xd1dfe100 0x100>;
 		};
 
+		dmcu: memory-controller@c0100000 {
+			compatible = "marvell,pxa988-dmcu";
+			reg = <0xc0100000 0x400>;
+		};
+
 		gpu: gpu@c0400000 {
 			compatible = "vivante,gc";
 			reg = <0xc0400000 0x2000>;
