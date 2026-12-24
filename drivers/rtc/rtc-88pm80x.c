@@ -36,6 +36,10 @@
 #define PM800_POWER_DOWN_LOG1	(0xE5)
 #define PM800_POWER_DOWN_LOG2	(0xE6)
 
+/* User data registers. The last one, 0xEF, holds the reason of a reboot. */
+#define PM800_USER_DATA1		(0xEA)
+#define PM800_USER_DATA_SIZE		5
+
 struct pm80x_rtc_info {
 	struct pm80x_chip *chip;
 	struct regmap *map;
@@ -237,8 +241,29 @@ static int pm80x_rtc_resume(struct device *dev)
 
 static SIMPLE_DEV_PM_OPS(pm80x_rtc_pm_ops, pm80x_rtc_suspend, pm80x_rtc_resume);
 
+static int pm80x_rtc_nvram_read(void *priv, unsigned int offset, void *val,
+				size_t bytes)
+{
+	return regmap_bulk_read(priv, PM800_USER_DATA1 + offset, val, bytes);
+}
+
+static int pm80x_rtc_nvram_write(void *priv, unsigned int offset, void *val,
+				 size_t bytes)
+{
+	return regmap_bulk_write(priv, PM800_USER_DATA1 + offset, val, bytes);
+}
+
 static int pm80x_rtc_probe(struct platform_device *pdev)
 {
+	struct nvmem_config nvmem_cfg = {
+		.name = "88pm80x-nvram",
+		.type = NVMEM_TYPE_BATTERY_BACKED,
+		.word_size = 1,
+		.stride = 1,
+		.size = PM800_USER_DATA_SIZE,
+		.reg_read = pm80x_rtc_nvram_read,
+		.reg_write = pm80x_rtc_nvram_write,
+	};
 	struct pm80x_chip *chip = dev_get_drvdata(pdev->dev.parent);
 	struct pm80x_rtc_pdata *pdata = dev_get_platdata(&pdev->dev);
 	struct pm80x_rtc_info *info;
@@ -298,6 +323,11 @@ static int pm80x_rtc_probe(struct platform_device *pdev)
 	ret = devm_rtc_register_device(info->rtc_dev);
 	if (ret)
 		goto out_rtc;
+
+	nvmem_cfg.priv = info->map;
+	ret = devm_rtc_nvmem_register(info->rtc_dev, &nvmem_cfg);
+	if (ret)
+		dev_warn(&pdev->dev, "failed to register nvram: %d\n", ret);
 
 	/*
 	 * enable internal XO instead of internal 3.25MHz clock since it can
