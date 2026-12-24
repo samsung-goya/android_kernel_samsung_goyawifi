@@ -45,25 +45,42 @@ ENTRY(pxa988_cpu_resume)
 
 	mrc	p15, 0, r0, c0, c0, 5
 	and	r0, r0, #0xf
-	ldr	r2, =SCU_CPU_STATUS
-	ldrb	r3, [r2, r0]
-	bic	r3, r3, #0x3
-	strb	r3, [r2, r0]
+
+	/*
+	 * Both cores can wake at once after a cluster power-down. The lock is
+	 * in memory that is never cached, as the MMU and caches are still off.
+	 */
+	adr	r1, pxa988_resume_lock_phys
+	ldr	r1, [r1]
+	mov	r3, #1
+1:	ldrex	r4, [r1]
+	teq	r4, #0
+	wfene
+	strexeq	r4, r3, [r1]
+	teqeq	r4, #0
+	bne	1b
+	dmb	sy
 
 	ldr	r2, =SCU_CTRL
 	ldr	r3, [r2]
 	tst	r3, #1
-	bne	l2_check
+	bne	scu_on
 
 	orr	r3, r3, #0x21
 	str	r3, [r2]
-	dsb	sy
 	mov	r4, #0xff
 	ldr	r5, =SCU_INVALIDATE
 	str	r4, [r5]
 	dsb	sy
 
-l2_check:
+scu_on:
+	/* Join coherency only once the SCU is ready for it. */
+	ldr	r2, =SCU_CPU_STATUS
+	ldrb	r3, [r2, r0]
+	bic	r3, r3, #0x3
+	strb	r3, [r2, r0]
+	dsb	sy
+
 #ifdef CONFIG_CACHE_L2X0
 	adr	r4, pxa988_l2_retained
 	ldr	r5, [r4]
@@ -99,6 +116,13 @@ l2_check:
 	dsb	sy
 done_l2:
 #endif
+	adr	r1, pxa988_resume_lock_phys
+	ldr	r1, [r1]
+	mov	r3, #0
+	dmb	sy
+	str	r3, [r1]
+	dsb	sy
+	sev
 	clrex
 	b	cpu_resume
 ENDPROC(pxa988_cpu_resume)
@@ -107,6 +131,10 @@ ENDPROC(pxa988_cpu_resume)
 	.globl pxa988_reset_handlers
 pxa988_reset_handlers:
 	.long	0
+	.long	0
+
+	.globl pxa988_resume_lock_phys
+pxa988_resume_lock_phys:
 	.long	0
 
 	.globl pxa988_l2_retained

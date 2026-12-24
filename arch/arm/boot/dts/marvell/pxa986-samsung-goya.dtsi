@@ -56,6 +56,7 @@
 		};
 
 		pm@8000000 {
+			compatible = "marvell,pxa988-pm-memory";
 			reg = <0x08000000 0x00100000>;
 			no-map;
 		};

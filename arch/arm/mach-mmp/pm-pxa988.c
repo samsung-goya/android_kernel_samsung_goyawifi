@@ -131,6 +131,7 @@ extern void pxa988_cpu_reset_entry(void);
 extern void pxa988_cpu_resume(void);
 extern u32 pxa988_reset_handlers[2];
 extern u32 pxa988_l2_retained;
+extern u32 pxa988_resume_lock_phys;
 extern u32 pxa988_l2x0_regs_phys;
 
 static void __iomem *apmu_base;
@@ -179,6 +180,33 @@ void pxa988_set_reset_handler(unsigned int cpu, u32 phys_addr)
 u32 pxa988_get_reset_entry_phys(void)
 {
 	return __pa(pxa988_cpu_reset_entry);
+}
+
+/* The lock that pxa988_cpu_resume() takes, in memory the kernel never maps. */
+static int __init pxa988_init_resume_lock(void)
+{
+	struct device_node *np;
+	struct resource res;
+	void __iomem *lock;
+	int ret;
+
+	np = of_find_compatible_node(NULL, NULL, "marvell,pxa988-pm-memory");
+	ret = of_address_to_resource(np, 0, &res);
+	of_node_put(np);
+	if (ret)
+		return ret;
+
+	lock = ioremap(res.start, sizeof(u32));
+	if (!lock)
+		return -ENOMEM;
+	/* RAM survives a warm reset. */
+	writel(0, lock);
+	iounmap(lock);
+
+	pxa988_resume_lock_phys = res.start;
+	pxa988_clean_var(&pxa988_resume_lock_phys, sizeof(u32));
+
+	return 0;
 }
 
 static void pxa988_c2_nop(void *info)
@@ -816,6 +844,11 @@ static int __init pxa988_pm_init(void)
 
 	if (!apmu_base || !mpmu_base || !scu_base || !gic_dist_base) {
 		pr_err("pxa988-pm: missing APMU, MPMU, SCU or GIC base\n");
+		return -ENODEV;
+	}
+
+	if (pxa988_init_resume_lock()) {
+		pr_err("pxa988-pm: missing memory for the resume lock\n");
 		return -ENODEV;
 	}
 
