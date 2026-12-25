@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/usb/chipidea.h>
 #include <linux/usb/hcd.h>
@@ -21,6 +22,8 @@
 struct ci_hdrc_usb2_priv {
 	struct platform_device	*ci_pdev;
 	struct clk		*clk;
+	struct phy		*phy;
+	bool			supports_runtime_pm;
 };
 
 static const struct ci_hdrc_platform_data ci_default_pdata = {
@@ -42,6 +45,7 @@ static const struct ci_hdrc_platform_data ci_pxa988_pdata = {
 	.capoffset	= DEF_CAPOFFSET,
 	.flags		= CI_HDRC_DISABLE_STREAMING |
 			  CI_HDRC_REQUIRES_ALIGNED_DMA |
+			  CI_HDRC_SUPPORTS_RUNTIME_PM |
 			  CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS,
 };
 
@@ -89,6 +93,16 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
 	}
 
 	ci_pdata->name = dev_name(dev);
+	priv->supports_runtime_pm = ci_pdata->flags & CI_HDRC_SUPPORTS_RUNTIME_PM;
+
+	if (priv->supports_runtime_pm) {
+		priv->phy = devm_phy_get(dev, "usb-phy");
+		if (IS_ERR(priv->phy)) {
+			ret = dev_err_probe(dev, PTR_ERR(priv->phy),
+					    "failed to get the phy\n");
+			goto clk_err;
+		}
+	}
 
 	priv->ci_pdev = ci_hdrc_add_device(dev, pdev->resource,
 					   pdev->num_resources, ci_pdata);
@@ -103,7 +117,10 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, priv);
 
-	pm_runtime_no_callbacks(dev);
+	if (priv->supports_runtime_pm)
+		pm_runtime_set_active(dev);
+	else
+		pm_runtime_no_callbacks(dev);
 	pm_runtime_enable(dev);
 
 	return 0;
@@ -117,10 +134,63 @@ static void ci_hdrc_usb2_remove(struct platform_device *pdev)
 {
 	struct ci_hdrc_usb2_priv *priv = platform_get_drvdata(pdev);
 
+	if (priv->supports_runtime_pm)
+		pm_runtime_get_sync(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	ci_hdrc_remove_device(priv->ci_pdev);
 	clk_disable_unprepare(priv->clk);
+	if (priv->supports_runtime_pm) {
+		pm_runtime_set_suspended(&pdev->dev);
+		pm_runtime_put_noidle(&pdev->dev);
+	}
 }
+
+/*
+ * The controller is a child of this device, so it is in low power mode here.
+ * It keeps its registers without the clock. The PHY is not needed to notice a
+ * cable, extcon does that.
+ */
+static int ci_hdrc_usb2_runtime_suspend(struct device *dev)
+{
+	struct ci_hdrc_usb2_priv *priv = dev_get_drvdata(dev);
+
+	phy_power_off(priv->phy);
+	phy_exit(priv->phy);
+	clk_disable_unprepare(priv->clk);
+
+	return 0;
+}
+
+static int ci_hdrc_usb2_runtime_resume(struct device *dev)
+{
+	struct ci_hdrc_usb2_priv *priv = dev_get_drvdata(dev);
+	int ret;
+
+	ret = clk_prepare_enable(priv->clk);
+	if (ret)
+		return ret;
+
+	ret = phy_init(priv->phy);
+	if (ret)
+		goto err_clk;
+
+	ret = phy_power_on(priv->phy);
+	if (ret)
+		goto err_phy;
+
+	return 0;
+
+err_phy:
+	phy_exit(priv->phy);
+err_clk:
+	clk_disable_unprepare(priv->clk);
+	return ret;
+}
+
+static const struct dev_pm_ops ci_hdrc_usb2_pm_ops = {
+	RUNTIME_PM_OPS(ci_hdrc_usb2_runtime_suspend,
+		       ci_hdrc_usb2_runtime_resume, NULL)
+};
 
 static struct platform_driver ci_hdrc_usb2_driver = {
 	.probe	= ci_hdrc_usb2_probe,
@@ -128,6 +198,7 @@ static struct platform_driver ci_hdrc_usb2_driver = {
 	.driver	= {
 		.name		= "chipidea-usb2",
 		.of_match_table	= ci_hdrc_usb2_of_match,
+		.pm		= pm_ptr(&ci_hdrc_usb2_pm_ops),
 	},
 };
 module_platform_driver(ci_hdrc_usb2_driver);
