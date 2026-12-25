@@ -20,6 +20,8 @@
 					 PM800_MEAS_GP2_EN | PM800_MEAS_GP3_EN | \
 					 PM800_MEAS_GP4_EN)
 #define PM822_GPADC_NON_STOP		BIT(1)
+/* Measure less often while the system is asleep */
+#define PM822_GPADC_SLP_DUTY		(BIT(4) | BIT(5))
 #define PM822_GPADC_BIAS3		0x0D
 #define PM822_GPADC_BIAS4		0x0E
 #define PM822_GPADC_BIAS_OUT2		BIT(6)
@@ -132,8 +134,10 @@ static int pm822_gpadc_hw_init(struct device *dev, struct regmap *map)
 		return ret;
 
 	ret = regmap_update_bits(map, PM800_GPADC_MISC_CONFIG2,
-				 PM800_GPADC_MISC_GPFSM_EN | PM822_GPADC_NON_STOP,
-				 PM800_GPADC_MISC_GPFSM_EN | PM822_GPADC_NON_STOP);
+				 PM800_GPADC_MISC_GPFSM_EN |
+				 PM822_GPADC_NON_STOP | PM822_GPADC_SLP_DUTY,
+				 PM800_GPADC_MISC_GPFSM_EN |
+				 PM822_GPADC_NON_STOP | PM822_GPADC_SLP_DUTY);
 	if (ret)
 		return ret;
 
