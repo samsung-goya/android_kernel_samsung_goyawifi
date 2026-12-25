@@ -46,8 +46,9 @@
 #define PM822_MAX_UA			3000000
 /* Largest difference between the voltage under load and at rest */
 #define PM822_LOAD_UV			250000
-/* The same, right after waking up from a sleep long enough to be at rest */
-#define PM822_WAKE_LOAD_UV		20000
+/* The same, for the first voltage after waking up. Measured: 0.08 V to 0.12 V */
+#define PM822_WAKE_LOAD_UV		120000
+/* The battery is at rest after not being used for this time */
 #define PM822_REST_MS			(30 * 60 * MSEC_PER_SEC)
 /* The reported capacity follows the model by at most 1% in this time */
 #define PM822_CAPACITY_MS		30000
@@ -256,6 +257,7 @@ static void pm822_model_rest(struct pm822_model *m, int uv, s64 ms)
 	m->rc1_uv = div64_s64((s64)m->rc1_uv * PM822_RC1_MS, PM822_RC1_MS + ms);
 	m->rc2_uv = div64_s64((s64)m->rc2_uv * PM822_RC2_MS, PM822_RC2_MS + ms);
 	m->current_ua = 0;
+	/* The model does not see what was used while asleep, the voltage does */
 	if (ms >= PM822_REST_MS)
 		m->soc = clamp(m->soc, pm822_uv_to_soc(m, uv),
 			       pm822_uv_to_soc(m, uv + PM822_WAKE_LOAD_UV));
