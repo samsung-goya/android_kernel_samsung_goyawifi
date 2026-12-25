@@ -842,6 +842,9 @@
 				regulator-name = "v_tsp_3v3";
 				regulator-min-microvolt = <2800000>;
 				regulator-max-microvolt = <2800000>;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			ldo2: ldo2 {
@@ -850,6 +853,9 @@
 				regulator-max-microvolt = <1900000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			ldo3: ldo3 {
@@ -858,18 +864,27 @@
 				regulator-max-microvolt = <2800000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			ldo4: ldo4 {
 				regulator-name = "v_sd_vmmc";
 				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <3300000>;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			ldo5: ldo5 {
 				regulator-name = "v_sd_vqmmc";
 				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <3300000>;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			ldo6: ldo6 {
@@ -893,6 +908,9 @@
 				regulator-max-microvolt = <3300000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			ldo9: ldo9 {
@@ -901,6 +919,9 @@
 				regulator-max-microvolt = <1800000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			ldo10: ldo10 {
@@ -920,6 +941,9 @@
 				regulator-max-microvolt = <3300000>;
 				regulator-boot-on;
 				regulator-always-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			ldo12: ldo12 {
@@ -927,6 +951,9 @@
 				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <1200000>;
 				regulator-boot-on;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			ldo13: ldo13 {
@@ -941,6 +968,9 @@
 				regulator-name = "v_micbias";
 				regulator-min-microvolt = <1700000>;
 				regulator-max-microvolt = <2800000>;
+				regulator-state-mem {
+					regulator-on-in-suspend;
+				};
 			};
 
 			voutsw: voutsw {
