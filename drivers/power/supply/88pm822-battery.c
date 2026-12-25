@@ -604,6 +604,9 @@ static int pm822_battery_probe(struct platform_device *pdev)
 		bat->soc_cell = NULL;
 	}
 
+	/* The charger may ask for it as soon as the battery is registered */
+	bat->temp_deci_c = pm822_read_temp(bat);
+
 	psy_cfg.drv_data = bat;
 	psy_cfg.fwnode = dev_fwnode(dev);
 	bat->psy = devm_power_supply_register(dev, &pm822_battery_desc,
