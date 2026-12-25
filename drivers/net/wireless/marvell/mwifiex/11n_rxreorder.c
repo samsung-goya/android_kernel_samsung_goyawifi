@@ -960,6 +960,22 @@ void mwifiex_11n_rxba_sync_event(struct mwifiex_private *priv,
 					seq_num = (MAX_TID_VALUE - 1) &
 						(tlv_seq_num + i * 8 + j);
 
+					/*
+					 * The window moves with the received
+					 * packets. Moving it ahead because of
+					 * a wrong number here would drop all
+					 * of them as too old.
+					 */
+					if (((seq_num - rx_reor_tbl_ptr->start_win) &
+					     (MAX_TID_VALUE - 1)) >=
+					    rx_reor_tbl_ptr->win_size) {
+						mwifiex_dbg(priv->adapter, INFO,
+							    "ignore seq=%d, start_win=%d\n",
+							    seq_num,
+							    rx_reor_tbl_ptr->start_win);
+						continue;
+					}
+
 					mwifiex_dbg(priv->adapter, ERROR,
 						    "drop packet,seq=%d\n",
 						    seq_num);
