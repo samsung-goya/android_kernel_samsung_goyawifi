@@ -4,8 +4,8 @@
  *
  */
 
+#include <linux/alarmtimer.h>
 #include <linux/delay.h>
-#include <linux/devm-helpers.h>
 #include <linux/extcon.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
@@ -15,10 +15,13 @@
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm.h>
+#include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/workqueue.h>
+
+#define SMB328_NAME				"smb328-charger"
 
 /* Configuration registers (volatile writes require CMD_A_ALLOW_WRITE) */
 #define SMB328_REG_CHARGE_CURRENT		0x00
@@ -107,6 +110,14 @@
 #define SMB328_DCP_INPUT_UA			1000000
 #define SMB328_DCP_FAST_UA			1550000
 
+/* Battery temperature limits, in units of 0.1 degrees Celsius */
+#define SMB328_TEMP_MIN_DECI_C			0
+#define SMB328_TEMP_MAX_DECI_C			450
+#define SMB328_TEMP_HYST_DECI_C			30
+#define SMB328_TEMP_POLL_MS			60000
+/* Time to get from the alarm to the check, including the resume */
+#define SMB328_TEMP_WAKE_MS			5000
+
 enum smb328_cable_state {
 	SMB328_CABLE_NONE = 0,
 	SMB328_CABLE_USB_SDP,
@@ -123,11 +134,17 @@ struct smb328_charger {
 	struct extcon_dev *edev;
 	struct notifier_block edev_nb;
 	struct work_struct extcon_work;
+	struct work_struct temp_work;
+	struct alarm temp_alarm;
 	struct mutex lock;
 
 	enum smb328_cable_state cable;
 	bool otg_enabled;
-	bool thermal_suspend;
+	/* Charging is only allowed while this is POWER_SUPPLY_HEALTH_GOOD */
+	int temp_health;
+	int temp_min_deci_c;
+	int temp_max_deci_c;
+	bool config_failed;
 
 	u32 float_voltage_uv;
 	u32 term_current_ua;
@@ -249,7 +266,7 @@ static int smb328_configure_charger_locked(struct smb328_charger *chg)
 
 	/* Never enable charging while OTG boost is active or cable is absent */
 	if (chg->otg_enabled || chg->cable == SMB328_CABLE_NONE ||
-	    chg->thermal_suspend) {
+	    chg->temp_health != POWER_SUPPLY_HEALTH_GOOD) {
 		ret = smb328_disable_charging_locked(chg);
 		goto out_lock;
 	}
@@ -330,6 +347,102 @@ out_lock:
 	return ret;
 }
 
+static int smb328_battery_temp(struct power_supply *psy, void *data)
+{
+	union power_supply_propval *val = data;
+	size_t i;
+
+	for (i = 0; i < psy->num_supplies; i++) {
+		if (!strcmp(psy->supplied_from[i], SMB328_NAME) &&
+		    !power_supply_get_property(psy, POWER_SUPPLY_PROP_TEMP, val))
+			return 1;
+	}
+
+	return 0;
+}
+
+static int smb328_temp_to_health(struct smb328_charger *chg, int temp)
+{
+	int min = chg->temp_min_deci_c;
+	int max = chg->temp_max_deci_c;
+
+	/* Do not start again right after the battery is back within the limits */
+	if (chg->temp_health == POWER_SUPPLY_HEALTH_COLD)
+		min += SMB328_TEMP_HYST_DECI_C - 1;
+	else if (chg->temp_health == POWER_SUPPLY_HEALTH_OVERHEAT)
+		max -= SMB328_TEMP_HYST_DECI_C - 1;
+
+	if (temp >= max)
+		return POWER_SUPPLY_HEALTH_OVERHEAT;
+	if (temp <= min)
+		return POWER_SUPPLY_HEALTH_COLD;
+
+	return POWER_SUPPLY_HEALTH_GOOD;
+}
+
+/* Returns true if the charger has to be configured again */
+static bool smb328_check_temp(struct smb328_charger *chg)
+{
+	union power_supply_propval val;
+	int health;
+
+	/* Not under the lock, as this calls into the driver of the battery */
+	if (power_supply_for_each_psy(&val, smb328_battery_temp) <= 0)
+		return false;
+
+	guard(mutex)(&chg->lock);
+
+	health = smb328_temp_to_health(chg, val.intval);
+	if (health == chg->temp_health)
+		return false;
+
+	dev_info(chg->dev, "battery at %d dC, charging %s\n", val.intval,
+		 health == POWER_SUPPLY_HEALTH_GOOD ? "allowed" : "stopped");
+	chg->temp_health = health;
+
+	return true;
+}
+
+/* The battery also has to be checked while the system is asleep */
+static void smb328_start_alarm_locked(struct smb328_charger *chg)
+{
+	if (chg->cable != SMB328_CABLE_NONE)
+		alarm_start_timer(&chg->temp_alarm,
+				  ms_to_ktime(SMB328_TEMP_POLL_MS), true);
+	else
+		alarm_cancel(&chg->temp_alarm);
+}
+
+static void smb328_temp_alarm(struct alarm *alarm, ktime_t now)
+{
+	struct smb328_charger *chg =
+		container_of(alarm, struct smb328_charger, temp_alarm);
+
+	pm_wakeup_event(chg->dev, SMB328_TEMP_WAKE_MS);
+	queue_work(system_freezable_wq, &chg->temp_work);
+}
+
+static void smb328_temp_work(struct work_struct *work)
+{
+	struct smb328_charger *chg =
+		container_of(work, struct smb328_charger, temp_work);
+	bool changed;
+
+	changed = smb328_check_temp(chg);
+
+	mutex_lock(&chg->lock);
+	/* Try again if the charger did not respond, or it may still be on */
+	if (changed || chg->config_failed)
+		chg->config_failed = smb328_configure_charger_locked(chg) < 0;
+	smb328_start_alarm_locked(chg);
+	mutex_unlock(&chg->lock);
+
+	if (changed)
+		power_supply_changed(chg->psy);
+
+	pm_relax(chg->dev);
+}
+
 static void smb328_update_cable_state(struct smb328_charger *chg)
 {
 	enum smb328_cable_state next = SMB328_CABLE_NONE;
@@ -350,11 +463,16 @@ static void smb328_update_cable_state(struct smb328_charger *chg)
 		}
 	}
 
+	/* It was not checked while there was no cable */
+	if (next != SMB328_CABLE_NONE)
+		smb328_check_temp(chg);
+
 	mutex_lock(&chg->lock);
 	chg->cable = next;
 	chg->input_current_ua = input_ua;
 	chg->fast_current_ua = fast_ua;
-	smb328_configure_charger_locked(chg);
+	chg->config_failed = smb328_configure_charger_locked(chg) < 0;
+	smb328_start_alarm_locked(chg);
 	mutex_unlock(&chg->lock);
 
 	if (chg->psy)
@@ -476,6 +594,11 @@ static int smb328_get_status(struct smb328_charger *chg, int *status)
 		return 0;
 	}
 
+	if (chg->temp_health != POWER_SUPPLY_HEALTH_GOOD) {
+		*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	}
+
 	ret = regmap_read(chg->regmap, SMB328_REG_CHG_STATUS_C, &stat_c);
 	if (ret)
 		return ret;
@@ -513,7 +636,8 @@ static int smb328_get_health(struct smb328_charger *chg, int *health)
 		smb328_configure_charger_locked(chg);
 		mutex_unlock(&chg->lock);
 	} else {
-		*health = POWER_SUPPLY_HEALTH_GOOD;
+		*health = chg->cable == SMB328_CABLE_NONE ?
+			  POWER_SUPPLY_HEALTH_GOOD : chg->temp_health;
 	}
 
 	return 0;
@@ -609,7 +733,7 @@ static enum power_supply_property smb328_properties[] = {
 };
 
 static const struct power_supply_desc smb328_psy_desc = {
-	.name = "smb328-charger",
+	.name = SMB328_NAME,
 	.type = POWER_SUPPLY_TYPE_USB,
 	.properties = smb328_properties,
 	.num_properties = ARRAY_SIZE(smb328_properties),
@@ -665,6 +789,16 @@ out_lock:
 	return ret;
 }
 
+static void smb328_stop(void *data)
+{
+	struct smb328_charger *chg = data;
+
+	/* The work starts the alarm, and the alarm queues the work */
+	disable_work_sync(&chg->extcon_work);
+	disable_work_sync(&chg->temp_work);
+	alarm_cancel(&chg->temp_alarm);
+}
+
 static int smb328_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -681,7 +815,14 @@ static int smb328_probe(struct i2c_client *client)
 	mutex_init(&chg->lock);
 	i2c_set_clientdata(client, chg);
 
-	ret = devm_work_autocancel(dev, &chg->extcon_work, smb328_extcon_work);
+	INIT_WORK(&chg->extcon_work, smb328_extcon_work);
+	INIT_WORK(&chg->temp_work, smb328_temp_work);
+	alarm_init(&chg->temp_alarm, ALARM_BOOTTIME, smb328_temp_alarm);
+	chg->temp_health = POWER_SUPPLY_HEALTH_GOOD;
+	chg->temp_min_deci_c = SMB328_TEMP_MIN_DECI_C;
+	chg->temp_max_deci_c = SMB328_TEMP_MAX_DECI_C;
+
+	ret = devm_device_init_wakeup(dev);
 	if (ret)
 		return ret;
 
@@ -713,6 +854,10 @@ static int smb328_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(chg->psy),
 				     "failed to register power supply\n");
 
+	ret = devm_add_action_or_reset(dev, smb328_stop, chg);
+	if (ret)
+		return ret;
+
 	chg->float_voltage_uv = SMB328_FLOAT_MAX_UV;
 	chg->term_current_ua = SMB328_TERM_DEFAULT_UA;
 	chg->max_fast_current_ua = SMB328_DCP_FAST_UA;
@@ -728,6 +873,12 @@ static int smb328_probe(struct i2c_client *client)
 		if (chg->bat_info->constant_charge_current_max_ua > 0)
 			chg->max_fast_current_ua =
 				chg->bat_info->constant_charge_current_max_ua;
+		if (chg->bat_info->temp_alert_min != INT_MIN)
+			chg->temp_min_deci_c =
+				chg->bat_info->temp_alert_min * 10;
+		if (chg->bat_info->temp_alert_max != INT_MAX)
+			chg->temp_max_deci_c =
+				chg->bat_info->temp_alert_max * 10;
 		power_supply_put_battery_info(chg->psy, chg->bat_info);
 	}
 
@@ -754,7 +905,7 @@ static int smb328_probe(struct i2c_client *client)
 						smb328_irq_handler,
 						IRQF_TRIGGER_FALLING |
 						IRQF_ONESHOT,
-						"smb328-charger", chg);
+						SMB328_NAME, chg);
 		if (ret)
 			return dev_err_probe(dev, ret,
 					     "failed to request irq %d\n",
@@ -820,7 +971,7 @@ MODULE_DEVICE_TABLE(of, smb328_of_match);
 
 static struct i2c_driver smb328_driver = {
 	.driver = {
-		.name = "smb328-charger",
+		.name = SMB328_NAME,
 		.of_match_table = smb328_of_match,
 		.pm = pm_sleep_ptr(&smb328_pm_ops),
 	},
