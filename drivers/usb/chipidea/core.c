@@ -829,6 +829,11 @@ static int ci_extcon_register(struct ci_hdrc *ci)
 			dev_err(ci->dev, "register VBUS failed\n");
 			return ret;
 		}
+
+		/* The cable may have been detected since ci_get_platdata() */
+		ret = extcon_get_state(vbus->edev, EXTCON_USB);
+		if (ret >= 0 && ret != vbus->connected)
+			ci_cable_notifier(&vbus->nb, ret, NULL);
 	}
 
 	return 0;
@@ -956,6 +961,12 @@ static void ci_get_otg_capable(struct ci_hdrc *ci)
 		ci->is_otg = (hw_read(ci, CAP_DCCPARAMS,
 				DCCPARAMS_DC | DCCPARAMS_HC)
 					== (DCCPARAMS_DC | DCCPARAMS_HC));
+
+	/* A device-only controller can follow VBUS too when extcon reports it */
+	if (ci->platdata->dr_mode == USB_DR_MODE_PERIPHERAL &&
+	    !IS_ERR_OR_NULL(ci->platdata->vbus_extcon.edev))
+		ci->is_otg = true;
+
 	if (ci->is_otg) {
 		dev_dbg(ci->dev, "It is OTG capable controller\n");
 		/* Disable and clear all OTG irq */
