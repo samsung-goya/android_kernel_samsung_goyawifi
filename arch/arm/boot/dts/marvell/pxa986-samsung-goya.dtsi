@@ -178,8 +178,15 @@
 			3719000 15
 			3694000 10
 			3670000 5
+			3640000 4
+			3598000 3
+			3545000 2
+			3474000 1
 			3373000 0
 		>;
+		factory-internal-resistance-micro-ohms = <162000>;
+		resistance-temp-table = <40 94>, <25 100>, <10 131>,
+					<(-5) 236>, <(-20) 1254>;
 	};
 
 	battery_fg: battery-fuelgauge {
@@ -188,6 +195,8 @@
 		io-channel-names = "vbat", "temp";
 		monitored-battery = <&battery>;
 		power-supplies = <&charger>;
+		nvmem-cells = <&battery_soc>;
+		nvmem-cell-names = "soc";
 	};
 
 	i2c_charger: i2c-charger {
@@ -954,6 +963,18 @@
 
 		pmic_rtc: rtc {
 			compatible = "marvell,88pm80x-rtc";
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				/* Shared with the stock kernel */
+				battery_soc: soc@4 {
+					reg = <0x4 0x1>;
+					bits = <0 7>;
+				};
+			};
 		};
 
 		pmic_gpadc: gpadc {
