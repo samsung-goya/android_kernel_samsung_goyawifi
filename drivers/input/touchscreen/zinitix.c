@@ -322,6 +322,12 @@ static int zinitix_init_touch(struct bt541_ts_data *bt541)
 	if (error)
 		return error;
 
+	/* Nothing uses the interrupts that come without a touch */
+	error = zinitix_write_u16(client,
+				  ZINITIX_PERIODICAL_INTERRUPT_INTERVAL, 0);
+	if (error)
+		return error;
+
 	/* clear queue */
 	for (i = 0; i < 10; i++) {
 		zinitix_write_cmd(client, ZINITIX_CLEAR_INT_STATUS_CMD);
