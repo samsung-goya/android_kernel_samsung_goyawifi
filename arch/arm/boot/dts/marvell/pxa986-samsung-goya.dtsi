@@ -156,6 +156,7 @@
 		constant-charge-voltage-max-microvolt = <4330000>;
 		constant-charge-current-max-microamp = <1550000>;
 		charge-term-current-microamp = <200000>;
+		alert-celsius = <0 45>;
 		ocv-capacity-celsius = <25>;
 		ocv-capacity-table-0 = <
 			4320000 100
