@@ -256,6 +256,9 @@ static int pm80x_rtc_probe(struct platform_device *pdev)
 	info->rtc_dev->ops = &pm80x_rtc_ops;
 	info->rtc_dev->range_max = U32_MAX;
 
+	/* The wakealarm attribute is only created if this is already set */
+	device_set_wakeup_capable(&pdev->dev, true);
+
 	ret = devm_rtc_register_device(info->rtc_dev);
 	if (ret)
 		goto out_rtc;
