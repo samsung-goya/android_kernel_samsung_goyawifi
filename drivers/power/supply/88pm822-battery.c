@@ -382,7 +382,9 @@ static bool pm822_battery_sample(struct pm822_battery *bat)
 	uv = mv * 1000;
 	temp = pm822_read_temp(bat);
 	status = pm822_get_charger_status(bat);
-	external = status != POWER_SUPPLY_STATUS_DISCHARGING;
+	/* If the charger is stopped, the system runs from the battery */
+	external = status == POWER_SUPPLY_STATUS_CHARGING ||
+		   status == POWER_SUPPLY_STATUS_FULL;
 
 	uohm = bat->bat_info->factory_internal_resistance_uohm;
 	if (bat->bat_info->resist_table)
