@@ -105,9 +105,15 @@ static int pxa988_ddr_probe(struct platform_device *pdev)
 	priv->devfreq = devm_devfreq_add_device(dev, &priv->profile,
 						DEVFREQ_GOV_PASSIVE,
 						&priv->passive_data);
-	if (IS_ERR(priv->devfreq))
+	if (IS_ERR(priv->devfreq)) {
+		/*
+		 * The voltage vote goes away with this device. 533 MHz needs
+		 * it, 312 MHz runs at the lowest voltage.
+		 */
+		dev_pm_opp_set_rate(dev, 312000000);
 		return dev_err_probe(dev, PTR_ERR(priv->devfreq),
 				     "failed to register DDR devfreq device\n");
+	}
 
 	return 0;
 }
