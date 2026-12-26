@@ -258,19 +258,6 @@ static int sa1100_rtc_probe(struct platform_device *pdev)
 	if (IS_ERR(info->rtc))
 		return PTR_ERR(info->rtc);
 
-	ret = devm_request_irq(&pdev->dev, irq_1hz, sa1100_rtc_interrupt, 0,
-			       "rtc 1Hz", &pdev->dev);
-	if (ret) {
-		dev_err(&pdev->dev, "IRQ %d already in use.\n", irq_1hz);
-		return ret;
-	}
-	ret = devm_request_irq(&pdev->dev, irq_alarm, sa1100_rtc_interrupt, 0,
-			       "rtc Alrm", &pdev->dev);
-	if (ret) {
-		dev_err(&pdev->dev, "IRQ %d already in use.\n", irq_alarm);
-		return ret;
-	}
-
 	base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(base))
 		return PTR_ERR(base);
@@ -291,7 +278,29 @@ static int sa1100_rtc_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, info);
 	device_init_wakeup(&pdev->dev, true);
 
-	return sa1100_rtc_init(pdev, info);
+	ret = sa1100_rtc_init(pdev, info);
+	if (ret)
+		return ret;
+
+	/* An alarm set before a reset can still be pending. */
+	ret = devm_request_irq(&pdev->dev, irq_1hz, sa1100_rtc_interrupt, 0,
+			       "rtc 1Hz", &pdev->dev);
+	if (ret) {
+		dev_err(&pdev->dev, "IRQ %d already in use.\n", irq_1hz);
+		goto err_clk;
+	}
+	ret = devm_request_irq(&pdev->dev, irq_alarm, sa1100_rtc_interrupt, 0,
+			       "rtc Alrm", &pdev->dev);
+	if (ret) {
+		dev_err(&pdev->dev, "IRQ %d already in use.\n", irq_alarm);
+		goto err_clk;
+	}
+
+	return 0;
+
+err_clk:
+	clk_disable_unprepare(info->clk);
+	return ret;
 }
 
 static void sa1100_rtc_remove(struct platform_device *pdev)
