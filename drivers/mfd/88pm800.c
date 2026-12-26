@@ -409,7 +409,6 @@ static int pm822_reboot_notifier(struct notifier_block *nb,
 	struct pm80x_chip *chip = container_of(nb, struct pm80x_chip, reboot_nb);
 	const char *cmd = data;
 	unsigned int val;
-	int ret;
 
 	if (action != SYS_RESTART)
 		return NOTIFY_DONE;
@@ -430,17 +429,14 @@ static int pm822_reboot_notifier(struct notifier_block *nb,
 			val = PM822_REBOOT_DOWNLOAD;
 	}
 
-	ret = regmap_update_bits(chip->regmap, PM822_GENERAL_USE_REG,
-				 PM822_REBOOT_DN_MASK, val);
-	dev_info(chip->dev, "reboot action=%lu cmd='%s' -> reg 0xef=0x%02x (ret=%d)\n",
-		 action, cmd ? cmd : "(null)", val, ret);
+	regmap_update_bits(chip->regmap, PM822_GENERAL_USE_REG,
+			   PM822_REBOOT_DN_MASK, val);
 
 	return NOTIFY_DONE;
 }
 
 static int pm822_hw_init(struct pm80x_chip *chip)
 {
-	unsigned int reason = 0;
 	int ret;
 
 	/*
@@ -502,16 +498,9 @@ static int pm822_hw_init(struct pm80x_chip *chip)
 	if (ret < 0)
 		return ret;
 
-	if (regmap_read(chip->regmap, PM822_GENERAL_USE_REG, &reason) == 0) {
-		dev_info(chip->dev, "88PM822 general use reg = 0x%02x\n",
-			 reason);
-		/*
-		 * Unconditionally reset 0xef to PM822_BOOT_BY_HW_RESET (0x07)
-		 * so any prior recovery/shutdown state is cleared on boot.
-		 */
-		regmap_write(chip->regmap, PM822_GENERAL_USE_REG,
-			     PM822_BOOT_BY_HW_RESET);
-	}
+	/* Clear any prior recovery/shutdown state. */
+	regmap_write(chip->regmap, PM822_GENERAL_USE_REG,
+		     PM822_BOOT_BY_HW_RESET);
 
 	chip->reboot_nb.notifier_call = pm822_reboot_notifier;
 	ret = devm_register_reboot_notifier(chip->dev, &chip->reboot_nb);
