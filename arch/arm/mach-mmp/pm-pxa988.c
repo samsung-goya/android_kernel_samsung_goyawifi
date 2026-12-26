@@ -11,7 +11,9 @@
 #include <linux/cpumask.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/irq.h>
 #include <linux/irqchip/arm-gic.h>
+#include <linux/irqdomain.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -657,6 +659,47 @@ static void pxa988_ipi_wakeup(const struct cpumask *mask)
 		}
 	}
 }
+
+static struct irq_chip pxa988_sgi_chip;
+static void (*gic_ipi_send_mask)(struct irq_data *d,
+				 const struct cpumask *mask);
+
+static void pxa988_ipi_send_mask(struct irq_data *d, const struct cpumask *mask)
+{
+	gic_ipi_send_mask(d, mask);
+	pxa988_ipi_wakeup(mask);
+}
+
+/* Give the SGIs a copy of the GIC's irq_chip that also wakes the target. */
+static int __init pxa988_init_sgis(void)
+{
+	struct device_node *np;
+	struct irq_domain *domain;
+	unsigned int i, virq;
+
+	np = of_find_compatible_node(NULL, NULL, "arm,cortex-a9-gic");
+	domain = irq_find_host(np);
+	of_node_put(np);
+
+	for (i = 0; domain && i < 8; i++) {
+		virq = irq_find_mapping(domain, i);
+		if (!virq)
+			break;
+		if (!i) {
+			pxa988_sgi_chip = *irq_get_chip(virq);
+			gic_ipi_send_mask = pxa988_sgi_chip.ipi_send_mask;
+			pxa988_sgi_chip.ipi_send_mask = pxa988_ipi_send_mask;
+		}
+		irq_set_chip(virq, &pxa988_sgi_chip);
+	}
+
+	return i == 8 ? 0 : -ENODEV;
+}
+#else
+static inline int pxa988_init_sgis(void)
+{
+	return 0;
+}
 #endif
 
 #ifdef CONFIG_CPU_IDLE
@@ -1113,9 +1156,10 @@ static int __init pxa988_pm_init(void)
 		of_node_put(np);
 	}
 
-#ifdef CONFIG_SMP
-	gic_post_ipi_hook = pxa988_ipi_wakeup;
-#endif
+	if (pxa988_init_sgis()) {
+		pr_err("pxa988-pm: cannot take over the SGIs\n");
+		return -ENODEV;
+	}
 
 #ifdef CONFIG_PM_SLEEP
 	suspend_set_ops(&pxa988_pm_ops);
