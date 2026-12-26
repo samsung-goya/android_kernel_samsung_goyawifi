@@ -170,6 +170,8 @@ static const u32 icu_gbl_mask_off[2] = { ICU_GBL_MASK_CPU0, ICU_GBL_MASK_CPU1 };
 static atomic_t pxa988_c2_disabled = ATOMIC_INIT(0);
 static DEFINE_RAW_SPINLOCK(pxa988_lpm_lock);
 static bool cpu_going_down[2];
+/* Counts the returns from pxa988_power_down() */
+static unsigned int cpu_wakes[2];
 static bool cpu_done[2];
 static atomic_t pxa988_exit_barrier;
 static u32 saved_apcr;
@@ -665,6 +667,26 @@ static bool pxa988_core_is_off(unsigned int cpu)
 }
 
 /*
+ * OP-TEE makes a core's SGIs Non-secure again when that core wakes up. Until
+ * then the GIC drops the ones that Linux sends to it, so after the cluster lost
+ * power the other core must have been up once before anything relies on them.
+ */
+static void pxa988_wake_other(unsigned int other)
+{
+	unsigned int wakes = READ_ONCE(cpu_wakes[other]);
+	unsigned int us;
+
+	for (us = 0; READ_ONCE(cpu_going_down[other]) &&
+		     READ_ONCE(cpu_wakes[other]) == wakes; us++) {
+		if (us % PXA988_REPOKE_US == 0)
+			pxa988_poke_core(other);
+		if (us == USEC_PER_SEC)
+			pr_err("pxa988-pm: CPU%u does not wake up\n", other);
+		udelay(1);
+	}
+}
+
+/*
  * Power down this core. CPU0 must come last: it also picks how deep the whole
  * cluster goes, so CPU1 has to be off or offline by then. Returns the state
  * entered, or LPM_C1 if the core never tried.
@@ -673,6 +695,7 @@ static __cpuidle int pxa988_enter_lpm(unsigned int cpu,
 				      enum pxa988_lpm_state req, bool is_s2idle)
 {
 	enum pxa988_lpm_state target = LPM_C2;
+	bool cluster_lost;
 
 	/*
 	 * From here on the GIC may not be able to wake this core. Senders check
@@ -707,6 +730,7 @@ static __cpuidle int pxa988_enter_lpm(unsigned int cpu,
 	pxa988_power_down(target);
 	ct_cpuidle_exit();
 
+	WRITE_ONCE(cpu_wakes[cpu], cpu_wakes[cpu] + 1);
 	WRITE_ONCE(cpu_going_down[cpu], false);
 	pxa988_clr_lpm_regs(cpu, false);
 
@@ -720,11 +744,16 @@ static __cpuidle int pxa988_enter_lpm(unsigned int cpu,
 
 	/* Only if the cluster really lost power, and only the first core. */
 	raw_spin_lock(&pxa988_lpm_lock);
-	if (!(readl_relaxed(gic_dist_base + GIC_DIST_CTRL) & 1))
+	cluster_lost = !(readl_relaxed(gic_dist_base + GIC_DIST_CTRL) & 1);
+	if (cluster_lost)
 		cpu_cluster_pm_exit();
 	raw_spin_unlock(&pxa988_lpm_lock);
 
 	cpu_pm_exit();
+
+	/* The coupled path brings both cores back by itself. */
+	if (optee && is_s2idle && cluster_lost && cpu_online(cpu ^ 1))
+		pxa988_wake_other(cpu ^ 1);
 
 	return target;
 }
