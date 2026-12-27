@@ -242,13 +242,6 @@ static const struct btmrvl_sdio_device btmrvl_sdio_sd8777 = {
 	.support_pscan_win_report = false,
 	.sd_blksz_fw_dl	= 256,
 	.supports_fw_dump = false,
-	/*
-	 * On SD8777 combo firmware, enabling BT autonomous sleep (BT_PS_ENABLE)
-	 * alongside WLAN Host Sleep prevents Func 1 (mwifiex_sdio) from waking
-	 * the shared chip on resume ("Firmware wakeup failed"). Host Sleep
-	 * (BT_CMD_HOST_SLEEP_ENABLE) still works cleanly with auto-sleep off.
-	 */
-	.no_auto_sleep	= true,
 };
 
 static const struct btmrvl_sdio_device btmrvl_sdio_sd8787 = {
@@ -921,6 +914,7 @@ static void btmrvl_sdio_interrupt(struct sdio_func *func)
 	struct btmrvl_private *priv;
 	struct btmrvl_sdio_card *card;
 	ulong flags;
+	u16 fw_status;
 	u8 ireg = 0;
 	int ret;
 
@@ -934,6 +928,18 @@ static void btmrvl_sdio_interrupt(struct sdio_func *func)
 	priv = card->priv;
 
 	if (priv->surprise_removed)
+		return;
+
+	/*
+	 * A sleeping card repeats the last byte it sent, so it can look as if it
+	 * had an interrupt. A data transfer would break its bus interface then.
+	 * The firmware status has two different bytes, which only a card that is
+	 * awake can return.
+	 */
+	if ((priv->adapter->ps_state == PS_SLEEP ||
+	     priv->adapter->hs_state == HS_ACTIVATED) &&
+	    (btmrvl_sdio_read_fw_status(card, &fw_status) ||
+	     fw_status != FIRMWARE_READY))
 		return;
 
 	if (card->reg->int_read_to_clear)
@@ -1550,7 +1556,6 @@ static int btmrvl_sdio_probe(struct sdio_func *func,
 		card->sd_blksz_fw_dl = data->sd_blksz_fw_dl;
 		card->support_pscan_win_report = data->support_pscan_win_report;
 		card->supports_fw_dump = data->supports_fw_dump;
-		card->no_auto_sleep = data->no_auto_sleep;
 	}
 
 	if (btmrvl_sdio_register_dev(card) < 0) {
@@ -1652,15 +1657,15 @@ static int btmrvl_sdio_suspend(struct device *dev)
 		return 0;
 	}
 
+	/* Commands are refused from here on, which would break the setup. */
+	if (test_bit(HCI_INIT, &card->priv->btmrvl_dev.hcidev->flags))
+		return -EBUSY;
+
 	/* Enable platform specific wakeup interrupt */
 	if (card->plt_wake_cfg && card->plt_wake_cfg->irq_bt >= 0 &&
 	    device_may_wakeup(dev)) {
 		card->plt_wake_cfg->wake_by_bt = false;
 		enable_irq(card->plt_wake_cfg->irq_bt);
-	/* Commands are refused from here on, which would break the setup. */
-	if (test_bit(HCI_INIT, &card->priv->btmrvl_dev.hcidev->flags))
-		return -EBUSY;
-
 		enable_irq_wake(card->plt_wake_cfg->irq_bt);
 	}
 
