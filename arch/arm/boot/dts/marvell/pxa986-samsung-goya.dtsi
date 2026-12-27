@@ -999,6 +999,10 @@
 			compatible = "marvell,88pm80x-onkey";
 		};
 
+		pmic_vbus: vbus {
+			compatible = "marvell,88pm80x-vbus";
+		};
+
 		pmic_rtc: rtc {
 			compatible = "marvell,88pm80x-rtc";
 
@@ -1141,7 +1145,7 @@
 };
 
 &usb {
-	extcon = <&muic>, <&muic>;
+	marvell,vbus-extcon = <&pmic_vbus>;
 	status = "okay";
 };
 
