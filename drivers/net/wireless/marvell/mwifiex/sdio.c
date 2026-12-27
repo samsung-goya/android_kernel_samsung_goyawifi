@@ -925,8 +925,12 @@ static int mwifiex_sdio_suspend(struct device *dev)
 		return 0;
 	}
 
-	/* Might still be loading firmware */
-	wait_for_completion(&card->fw_done);
+	/*
+	 * Might still be loading firmware. Do not wait for it: the wiphy that
+	 * this registers would come too late to be suspended.
+	 */
+	if (!completion_done(&card->fw_done))
+		return -EBUSY;
 
 	adapter = card->adapter;
 	if (!adapter) {
@@ -1361,20 +1365,16 @@ mwifiex_sdio_interrupt(struct sdio_func *func)
 {
 	struct mwifiex_adapter *adapter;
 	struct sdio_mmc_card *card;
+	u16 fw_status;
 
 	card = sdio_get_drvdata(func);
 	if (!card || !card->adapter) {
 		pr_err("int: func=%p card=%p adapter=%p\n",
-	u16 fw_status;
 		       func, card, card ? card->adapter : NULL);
 		return;
 	}
 	adapter = card->adapter;
 
-	if (!adapter->pps_uapsd_mode && adapter->ps_state == PS_STATE_SLEEP)
-		adapter->ps_state = PS_STATE_AWAKE;
-
-	mwifiex_interrupt_status(adapter);
 	/*
 	 * A sleeping card repeats the last byte it sent, so it can look as if it
 	 * had an interrupt. A data transfer would break its bus interface then.
@@ -1386,6 +1386,10 @@ mwifiex_sdio_interrupt(struct sdio_func *func)
 	     fw_status != FIRMWARE_READY_SDIO))
 		return;
 
+	if (!adapter->pps_uapsd_mode && adapter->ps_state == PS_STATE_SLEEP)
+		adapter->ps_state = PS_STATE_AWAKE;
+
+	mwifiex_interrupt_status(adapter);
 	mwifiex_main_process(adapter);
 }
 
