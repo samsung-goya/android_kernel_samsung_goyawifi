@@ -103,7 +103,7 @@ static struct mmp_clk_factor_masks isccr1_factor_masks = {
 /* Sorted ascending by output sysclk rate (Fin = vctcxo / 2 = 13 MHz). */
 static struct u32_fract isccr1_factor_tbl[] = {
 	{ .numerator = 1625, .denominator = 256 },	/* 2.048 MHz (8 kHz) */
-	{ .numerator = 3042, .denominator = 1321 },	/* 5.645 MHz (44.1 kHz) */
+	{ .numerator = 8125, .denominator = 3528 },	/* 5.6448 MHz (44.1 kHz) */
 	{ .numerator = 1625, .denominator = 768 },	/* 6.144 MHz (48 kHz) */
 };
 
