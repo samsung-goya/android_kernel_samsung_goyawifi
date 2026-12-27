@@ -124,6 +124,8 @@ struct pm822_battery {
 	int current_ua;
 	int temp_deci_c;
 	int temp_error;
+	int temp_min_deci_c;
+	int temp_max_deci_c;
 	int capacity;
 	int status;
 };
@@ -487,9 +489,9 @@ static int pm822_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_HEALTH:
 		if (bat->temp_error)
 			val->intval = POWER_SUPPLY_HEALTH_UNKNOWN;
-		else if (bat->temp_deci_c > 450)
+		else if (bat->temp_deci_c >= bat->temp_max_deci_c)
 			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
-		else if (bat->temp_deci_c < 0)
+		else if (bat->temp_deci_c <= bat->temp_min_deci_c)
 			val->intval = POWER_SUPPLY_HEALTH_COLD;
 		else
 			val->intval = POWER_SUPPLY_HEALTH_GOOD;
@@ -599,6 +601,8 @@ static int pm822_battery_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	bat->dev = dev;
+	bat->temp_min_deci_c = 0;
+	bat->temp_max_deci_c = 450;
 	mutex_init(&bat->lock);
 	INIT_DEFERRABLE_WORK(&bat->poll_work, pm822_battery_poll_work);
 	/* Not before the model is ready */
@@ -638,6 +642,11 @@ static int pm822_battery_probe(struct platform_device *pdev)
 	ret = power_supply_get_battery_info(bat->psy, &bat->bat_info);
 	if (ret)
 		return dev_err_probe(dev, ret, "no monitored-battery info\n");
+
+	if (bat->bat_info->temp_alert_min != INT_MIN)
+		bat->temp_min_deci_c = bat->bat_info->temp_alert_min * 10;
+	if (bat->bat_info->temp_alert_max != INT_MAX)
+		bat->temp_max_deci_c = bat->bat_info->temp_alert_max * 10;
 
 	bat->model.table = power_supply_find_ocv2cap_table(bat->bat_info, 25,
 							   &bat->model.table_len);
