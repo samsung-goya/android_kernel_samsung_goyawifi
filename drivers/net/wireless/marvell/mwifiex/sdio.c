@@ -1365,6 +1365,7 @@ mwifiex_sdio_interrupt(struct sdio_func *func)
 	card = sdio_get_drvdata(func);
 	if (!card || !card->adapter) {
 		pr_err("int: func=%p card=%p adapter=%p\n",
+	u16 fw_status;
 		       func, card, card ? card->adapter : NULL);
 		return;
 	}
@@ -1374,6 +1375,17 @@ mwifiex_sdio_interrupt(struct sdio_func *func)
 		adapter->ps_state = PS_STATE_AWAKE;
 
 	mwifiex_interrupt_status(adapter);
+	/*
+	 * A sleeping card repeats the last byte it sent, so it can look as if it
+	 * had an interrupt. A data transfer would break its bus interface then.
+	 * The firmware status has two different bytes, which only a card that is
+	 * awake can return.
+	 */
+	if ((adapter->ps_state != PS_STATE_AWAKE || adapter->hs_activated) &&
+	    (mwifiex_sdio_read_fw_status(adapter, &fw_status) ||
+	     fw_status != FIRMWARE_READY_SDIO))
+		return;
+
 	mwifiex_main_process(adapter);
 }
 
