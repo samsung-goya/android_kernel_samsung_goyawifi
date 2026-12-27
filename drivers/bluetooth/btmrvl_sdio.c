@@ -1657,6 +1657,10 @@ static int btmrvl_sdio_suspend(struct device *dev)
 	    device_may_wakeup(dev)) {
 		card->plt_wake_cfg->wake_by_bt = false;
 		enable_irq(card->plt_wake_cfg->irq_bt);
+	/* Commands are refused from here on, which would break the setup. */
+	if (test_bit(HCI_INIT, &card->priv->btmrvl_dev.hcidev->flags))
+		return -EBUSY;
+
 		enable_irq_wake(card->plt_wake_cfg->irq_bt);
 	}
 
