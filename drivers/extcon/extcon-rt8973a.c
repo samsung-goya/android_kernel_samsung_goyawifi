@@ -14,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/extcon-provider.h>
@@ -23,6 +24,8 @@
 #define	DELAY_MS_DEFAULT		20000	/* unit: millisecond */
 #define DELAY_MS_RECHECK		1000	/* unit: millisecond */
 #define DELAY_MS_DEBOUNCE		200	/* unit: millisecond */
+/* Time to stay awake after that, for the detection and those who wait for it */
+#define DELAY_MS_AWAKE			500	/* unit: millisecond */
 #define RT8973A_DCD_RETRIES		2
 
 struct muic_irq {
@@ -464,10 +467,13 @@ static irqreturn_t rt8973a_muic_irq_handler(int irq, void *data)
 		if (irq_type == RT8973A_INT1_DCD_T)
 			info->irq_dcd_timeout = true;
 		/* More interrupts may follow, so wait for them */
-		if (info->edev)
+		if (info->edev) {
+			pm_wakeup_event(info->dev,
+					DELAY_MS_DEBOUNCE + DELAY_MS_AWAKE);
 			mod_delayed_work(system_power_efficient_wq,
 					 &info->wq_detcable,
 					 msecs_to_jiffies(DELAY_MS_DEBOUNCE));
+		}
 		return IRQ_HANDLED;
 	case RT8973A_INT1_OVP:
 		info->irq_ovp = true;
@@ -513,6 +519,7 @@ static void rt8973a_muic_detect_cable_wq(struct work_struct *work)
 		info->irq_dcd_timeout = false;
 		info->retries++;
 		dev_dbg(info->dev, "no data contact, try %d\n", info->retries);
+		pm_wakeup_event(info->dev, DELAY_MS_RECHECK + DELAY_MS_AWAKE);
 		rt8973a_muic_redetect(info);
 		mod_delayed_work(system_power_efficient_wq, &info->wq_detcable,
 				 msecs_to_jiffies(DELAY_MS_RECHECK));
@@ -608,6 +615,11 @@ static int rt8973a_muic_i2c_probe(struct i2c_client *i2c)
 	INIT_WORK(&info->irq_work, rt8973a_muic_irq_work);
 	INIT_DELAYED_WORK(&info->wq_detcable, rt8973a_muic_detect_cable_wq);
 	info->cable_type = RT8973A_MUIC_ADC_OPEN;
+
+	/* A cable can wake up the system, which has to stay awake to detect it */
+	ret = devm_device_init_wakeup(info->dev);
+	if (ret)
+		return ret;
 
 	info->regmap = devm_regmap_init_i2c(i2c, &rt8973a_muic_regmap_config);
 	if (IS_ERR(info->regmap)) {
