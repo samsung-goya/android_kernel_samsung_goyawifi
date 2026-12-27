@@ -92,7 +92,7 @@
 #define MWIFIEX_WMM_SUBTYPE                0x01
 
 #define MWIFIEX_RETRY_LIMIT                14
-#define MWIFIEX_SDIO_BLOCK_SIZE            256
+#define MWIFIEX_SDIO_BLOCK_SIZE            320	/* SD8777: 7 * 256 overruns its buffer */
 
 #define MWIFIEX_BUF_FLAG_REQUEUED_PKT      BIT(0)
 #define MWIFIEX_BUF_FLAG_BRIDGED_PKT	   BIT(1)
