@@ -15,6 +15,13 @@ if EXTCON
 
 comment "Extcon Device Drivers"
 
+config EXTCON_88PM80X
+	tristate "Marvell 88PM80x cable detection"
+	depends on MFD_88PM800
+	help
+	  Say Y here to let the Marvell 88PM800 and 88PM822 PMICs detect whether
+	  a cable supplies 5 V. They cannot tell a charger from a USB port.
+
 config EXTCON_ADC_JACK
 	tristate "ADC Jack extcon support"
 	depends on IIO

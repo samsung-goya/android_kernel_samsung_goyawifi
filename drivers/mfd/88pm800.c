@@ -154,6 +154,20 @@ static const struct mfd_cell onkey_devs[] = {
 	 },
 };
 
+static const struct resource vbus_resources[] = {
+	DEFINE_RES_IRQ_NAMED(PM800_IRQ_CHG, "88pm80x-vbus"),
+};
+
+static const struct mfd_cell vbus_devs[] = {
+	{
+	 .name = "88pm80x-vbus",
+	 .of_compatible = "marvell,88pm80x-vbus",
+	 .num_resources = ARRAY_SIZE(vbus_resources),
+	 .resources = vbus_resources,
+	 .id = -1,
+	},
+};
+
 static const struct mfd_cell regulator_devs[] = {
 	{
 	 .name = "88pm80x-regulator",
@@ -715,6 +729,14 @@ static int device_800_init(struct pm80x_chip *chip,
 				      NULL);
 		if (ret) {
 			dev_err(chip->dev, "Failed to add gpadc subdev\n");
+			goto out_dev;
+		}
+
+		ret = mfd_add_devices(chip->dev, 0, vbus_devs,
+				      ARRAY_SIZE(vbus_devs), NULL, 0,
+				      regmap_irq_get_domain(chip->irq_data));
+		if (ret) {
+			dev_err(chip->dev, "Failed to add vbus subdev\n");
 			goto out_dev;
 		}
 
