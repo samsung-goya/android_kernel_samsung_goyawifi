@@ -2156,6 +2156,10 @@ static int __coda_start_decoding(struct coda_ctx *ctx)
 		int max_mb_y = 1088 / 16;
 		int max_mb_num = max_mb_x * max_mb_y;
 
+		/* also takes upright pictures */
+		if (dev->devtype->product == CODA_7542)
+			max_mb_y = max_mb_x;
+
 		coda_write(dev, max_mb_num << 16 | max_mb_x << 8 | max_mb_y,
 				CODA7_CMD_SET_FRAME_MAX_DEC_SIZE);
 	} else if (dev->devtype->product == CODA_960) {
