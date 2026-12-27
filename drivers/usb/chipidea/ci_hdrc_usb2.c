@@ -7,6 +7,7 @@
 
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
+#include <linux/extcon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
@@ -16,6 +17,7 @@
 #include <linux/usb/chipidea.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb/ulpi.h>
+#include <linux/workqueue.h>
 
 #include "ci.h"
 
@@ -24,6 +26,9 @@ struct ci_hdrc_usb2_priv {
 	struct clk		*clk;
 	struct phy		*phy;
 	bool			supports_runtime_pm;
+	struct extcon_dev	*vbus;
+	struct notifier_block	vbus_nb;
+	struct work_struct	vbus_work;
 };
 
 static const struct ci_hdrc_platform_data ci_default_pdata = {
@@ -57,6 +62,59 @@ static const struct of_device_id ci_hdrc_usb2_of_match[] = {
 	{ }
 };
 MODULE_DEVICE_TABLE(of, ci_hdrc_usb2_of_match);
+
+/*
+ * The controller starts as if a cable was connected. Follow the 5 V supply from
+ * then on, whatever kind of cable it comes from, so that a cable that is not
+ * recognized can only cost power.
+ */
+static void ci_hdrc_usb2_vbus_work(struct work_struct *work)
+{
+	struct ci_hdrc_usb2_priv *priv =
+		container_of(work, struct ci_hdrc_usb2_priv, vbus_work);
+	struct ci_hdrc *ci = platform_get_drvdata(priv->ci_pdev);
+	bool present = extcon_get_state(priv->vbus, EXTCON_USB) != 0;
+
+	if (!ci || present == ci->vbus_active)
+		return;
+
+	if (present)
+		usb_gadget_vbus_connect(&ci->gadget);
+	else
+		usb_gadget_vbus_disconnect(&ci->gadget);
+}
+
+static int ci_hdrc_usb2_vbus_notify(struct notifier_block *nb,
+				    unsigned long event, void *data)
+{
+	struct ci_hdrc_usb2_priv *priv =
+		container_of(nb, struct ci_hdrc_usb2_priv, vbus_nb);
+
+	queue_work(system_freezable_wq, &priv->vbus_work);
+
+	return NOTIFY_DONE;
+}
+
+static int ci_hdrc_usb2_get_vbus(struct device *dev,
+				 struct ci_hdrc_usb2_priv *priv)
+{
+	struct device_node *np;
+
+	np = of_parse_phandle(dev->of_node, "marvell,vbus-extcon", 0);
+	if (!np)
+		return 0;
+
+	priv->vbus = extcon_find_edev_by_node(np);
+	of_node_put(np);
+	if (IS_ERR(priv->vbus))
+		return dev_err_probe(dev, PTR_ERR(priv->vbus),
+				     "failed to get the vbus extcon\n");
+
+	INIT_WORK(&priv->vbus_work, ci_hdrc_usb2_vbus_work);
+	priv->vbus_nb.notifier_call = ci_hdrc_usb2_vbus_notify;
+
+	return 0;
+}
 
 static int ci_hdrc_usb2_probe(struct platform_device *pdev)
 {
@@ -102,6 +160,10 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
 					    "failed to get the phy\n");
 			goto clk_err;
 		}
+
+		ret = ci_hdrc_usb2_get_vbus(dev, priv);
+		if (ret)
+			goto clk_err;
 	}
 
 	priv->ci_pdev = ci_hdrc_add_device(dev, pdev->resource,
@@ -123,6 +185,18 @@ static int ci_hdrc_usb2_probe(struct platform_device *pdev)
 		pm_runtime_no_callbacks(dev);
 	pm_runtime_enable(dev);
 
+	if (priv->vbus) {
+		/* Without it USB stays on, which is better than not at all */
+		ret = extcon_register_notifier(priv->vbus, EXTCON_USB,
+					       &priv->vbus_nb);
+		if (ret) {
+			dev_warn(dev, "cannot follow vbus: %d\n", ret);
+			priv->vbus = NULL;
+		} else {
+			queue_work(system_freezable_wq, &priv->vbus_work);
+		}
+	}
+
 	return 0;
 
 clk_err:
@@ -134,6 +208,11 @@ static void ci_hdrc_usb2_remove(struct platform_device *pdev)
 {
 	struct ci_hdrc_usb2_priv *priv = platform_get_drvdata(pdev);
 
+	if (priv->vbus) {
+		extcon_unregister_notifier(priv->vbus, EXTCON_USB,
+					   &priv->vbus_nb);
+		cancel_work_sync(&priv->vbus_work);
+	}
 	if (priv->supports_runtime_pm)
 		pm_runtime_get_sync(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
@@ -148,7 +227,7 @@ static void ci_hdrc_usb2_remove(struct platform_device *pdev)
 /*
  * The controller is a child of this device, so it is in low power mode here.
  * It keeps its registers without the clock. The PHY is not needed to notice a
- * cable, extcon does that.
+ * cable, the PMIC does that.
  */
 static int ci_hdrc_usb2_runtime_suspend(struct device *dev)
 {
@@ -187,7 +266,19 @@ err_clk:
 	return ret;
 }
 
+/* The cable may have changed, or the core may have dropped the connection */
+static int ci_hdrc_usb2_resume(struct device *dev)
+{
+	struct ci_hdrc_usb2_priv *priv = dev_get_drvdata(dev);
+
+	if (priv->vbus)
+		queue_work(system_freezable_wq, &priv->vbus_work);
+
+	return 0;
+}
+
 static const struct dev_pm_ops ci_hdrc_usb2_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(NULL, ci_hdrc_usb2_resume)
 	RUNTIME_PM_OPS(ci_hdrc_usb2_runtime_suspend,
 		       ci_hdrc_usb2_runtime_resume, NULL)
 };
