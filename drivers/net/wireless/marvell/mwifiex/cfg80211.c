@@ -3541,6 +3541,9 @@ static int mwifiex_cfg80211_suspend(struct wiphy *wiphy,
 	memset(&hs_cfg, 0, sizeof(hs_cfg));
 	hs_cfg.conditions = le32_to_cpu(adapter->hs_cfg.conditions);
 
+	if (wowlan->any)
+		hs_cfg.conditions |= HS_CFG_COND_UNICAST_DATA;
+
 	if (wowlan->nd_config) {
 		mwifiex_dbg(adapter, INFO, "Wake on net detect\n");
 		hs_cfg.conditions |= HS_CFG_COND_MAC_EVENT;
@@ -4834,6 +4837,13 @@ int mwifiex_register_cfg80211(struct mwifiex_adapter *adapter)
 		wiphy->wowlan = &mwifiex_wowlan_support;
 	else
 		wiphy->wowlan = &mwifiex_wowlan_support_no_gtk;
+
+	/* Stay connected in system sleep if the card can wake the host. */
+	if (adapter->irq_wakeup >= 0) {
+		wiphy->wowlan_config = kzalloc_obj(*wiphy->wowlan_config);
+		if (wiphy->wowlan_config)
+			wiphy->wowlan_config->any = true;
+	}
 #endif
 
 	wiphy->coalesce = &mwifiex_coalesce_support;

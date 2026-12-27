@@ -1631,7 +1631,7 @@ static irqreturn_t mwifiex_irq_wakeup_handler(int irq, void *priv)
 	disable_irq_nosync(irq);
 
 	/* Notify PM core we are wakeup source */
-	pm_wakeup_event(adapter->dev, 0);
+	pm_wakeup_event(adapter->dev, 1000);
 	pm_system_wakeup();
 
 	return IRQ_HANDLED;
@@ -1654,7 +1654,7 @@ static void mwifiex_probe_of(struct mwifiex_adapter *adapter)
 
 	ret = devm_request_irq(dev, adapter->irq_wakeup,
 			       mwifiex_irq_wakeup_handler,
-			       IRQF_TRIGGER_LOW | IRQF_NO_AUTOEN,
+			       IRQF_NO_AUTOEN,
 			       "wifi_wake", adapter);
 	if (ret) {
 		dev_err(dev, "Failed to request irq_wakeup %d (%d)\n",
