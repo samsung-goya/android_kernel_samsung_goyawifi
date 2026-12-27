@@ -3360,7 +3360,7 @@ static const struct coda_devtype coda_devdata[] = {
 		.num_codecs   = ARRAY_SIZE(coda7542_codecs),
 		.vdevs        = coda7_video_devices,
 		.num_vdevs    = ARRAY_SIZE(coda7_video_devices),
-		/* the firmware keeps its per-instance state past the first 160 KiB */
+		/* 160 KiB shared by all instances, then 58 KiB for each of 10 */
 		.workbuf_size = 740 * 1024,
 		.tempbuf_size = 304 * 1024,
 		.iram_size    = 0x11600,
@@ -3472,7 +3472,8 @@ static int coda_probe(struct platform_device *pdev)
 	dev->debugfs_root = debugfs_create_dir("coda", NULL);
 
 	/* allocate auxiliary per-device buffers for the BIT processor */
-	if (dev->devtype->product == CODA_DX6) {
+	if (dev->devtype->product == CODA_DX6 ||
+	    dev->devtype->product == CODA_7542) {
 		ret = coda_alloc_aux_buf(dev, &dev->workbuf,
 					 dev->devtype->workbuf_size, "workbuf",
 					 dev->debugfs_root);
