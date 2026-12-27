@@ -31,6 +31,9 @@
 
 #define PXAV3_RPM_DELAY_MS     50
 
+/* An SDIO card signals its interrupt by pulling DAT1 low */
+#define PXAV3_DAT1_LVL		BIT(SDHCI_DATA_LVL_SHIFT + 1)
+
 #define SD_CLOCK_BURST_SIZE_SETUP		0x10A
 #define SDCLK_SEL	0x100
 #define SDCLK_DELAY_SHIFT	9
@@ -532,6 +535,17 @@ static int sdhci_pxav3_suspend(struct device *dev)
 	struct sdhci_host *host = dev_get_drvdata(dev);
 
 	pm_runtime_get_sync(dev);
+
+	/*
+	 * The card has data that came too late for its driver. It does not
+	 * signal that again, so it would not wake us up.
+	 */
+	if ((host->mmc->pm_flags & MMC_PM_KEEP_POWER) &&
+	    !(sdhci_readl(host, SDHCI_PRESENT_STATE) & PXAV3_DAT1_LVL)) {
+		pm_runtime_put_autosuspend(dev);
+		return -EBUSY;
+	}
+
 	if (host->tuning_mode != SDHCI_TUNING_MODE_3)
 		mmc_retune_needed(host->mmc);
 	ret = sdhci_suspend_host(host);
