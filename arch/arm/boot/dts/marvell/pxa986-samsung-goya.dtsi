@@ -646,6 +646,13 @@
 		DS_MEDIUM; PULL_FLOAT; EDGE_NONE; LPM_DRIVE_HIGH;
 	};
 
+	wifi_wake_pins: wifi-wake-pins {
+		pinctrl-single,pins = <
+			GPIO84 AF0
+		>;
+		MFP_PULL_UP;
+	};
+
 	ssp1_pins: ssp1-pins {
 		pinctrl-single,pins = <
 			GPIO21 AF1
@@ -1043,7 +1050,7 @@
 
 &sdh1 {
 	pinctrl-names = "default", "sleep";
-	pinctrl-0 = <&sdh1_pins &sdh1_cmd_pins &sdh1_clk_pins>;
+	pinctrl-0 = <&sdh1_pins &sdh1_cmd_pins &sdh1_clk_pins &wifi_wake_pins>;
 	pinctrl-1 = <&sdh1_sleep_pins>;
 	assigned-clocks = <&apmu PXA988_CLK_SDH1>;
 	assigned-clock-rates = <104000000>;
@@ -1056,6 +1063,15 @@
 	keep-power-in-suspend;
 	max-frequency = <45000000>;
 	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	wifi@1 {
+		compatible = "marvell,sd8777";
+		reg = <1>;
+		interrupts-extended = <&gpio 84 IRQ_TYPE_EDGE_FALLING>;
+		marvell,wakeup-pin = <9>;
+	};
 };
 
 &usbphy {
