@@ -931,7 +931,7 @@ static void pxa988_limit_idle(int max)
 }
 
 /* Maximum runtime cpuidle state (0=C1, 1=C2, 2=D1p, 3=D1). */
-static int pxa988_max_lpm = LPM_C1;
+static int pxa988_max_lpm = LPM_C2;
 static bool idle_registered;
 
 static int pxa988_set_max_lpm(const char *val, const struct kernel_param *kp)
