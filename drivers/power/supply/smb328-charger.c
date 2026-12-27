@@ -351,11 +351,18 @@ static int smb328_battery_temp(struct power_supply *psy, void *data)
 {
 	union power_supply_propval *val = data;
 	size_t i;
+	int ret;
 
 	for (i = 0; i < psy->num_supplies; i++) {
-		if (!strcmp(psy->supplied_from[i], SMB328_NAME) &&
-		    !power_supply_get_property(psy, POWER_SUPPLY_PROP_TEMP, val))
+		if (strcmp(psy->supplied_from[i], SMB328_NAME))
+			continue;
+		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_TEMP,
+						val);
+		if (!ret)
 			return 1;
+		/* There is a sensor, but it cannot be read */
+		if (ret == -ENODATA)
+			return ret;
 	}
 
 	return 0;
@@ -384,20 +391,27 @@ static int smb328_temp_to_health(struct smb328_charger *chg, int temp)
 static bool smb328_check_temp(struct smb328_charger *chg)
 {
 	union power_supply_propval val;
-	int health;
+	int health, ret;
 
 	/* Not under the lock, as this calls into the driver of the battery */
-	if (power_supply_for_each_psy(&val, smb328_battery_temp) <= 0)
+	ret = power_supply_for_each_psy(&val, smb328_battery_temp);
+	if (ret <= 0 && ret != -ENODATA)
 		return false;
 
 	guard(mutex)(&chg->lock);
 
-	health = smb328_temp_to_health(chg, val.intval);
+	if (ret > 0)
+		health = smb328_temp_to_health(chg, val.intval);
+	else
+		health = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
 	if (health == chg->temp_health)
 		return false;
 
-	dev_info(chg->dev, "battery at %d dC, charging %s\n", val.intval,
-		 health == POWER_SUPPLY_HEALTH_GOOD ? "allowed" : "stopped");
+	if (ret > 0)
+		dev_info(chg->dev, "battery at %d dC, charging %s\n", val.intval,
+			 health == POWER_SUPPLY_HEALTH_GOOD ? "allowed" : "stopped");
+	else
+		dev_warn(chg->dev, "battery temperature unknown, charging stopped\n");
 	chg->temp_health = health;
 
 	return true;

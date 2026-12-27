@@ -123,6 +123,7 @@ struct pm822_battery {
 	int ocv_uv;
 	int current_ua;
 	int temp_deci_c;
+	int temp_error;
 	int capacity;
 	int status;
 };
@@ -315,14 +316,23 @@ static void pm822_battery_save(struct pm822_battery *bat)
 		bat->saved = percent;
 }
 
-static int pm822_read_temp(struct pm822_battery *bat)
+/* Returns 25 degrees for the model if the temperature is not known */
+static int pm822_update_temp(struct pm822_battery *bat)
 {
-	int mv;
+	int mv, temp = 250, error = 0;
 
-	if (!bat->temp_chan || pm822_read_avg_mv(bat->temp_chan, &mv))
-		return 250;
+	if (!bat->temp_chan)
+		error = -ENODEV;
+	else if (pm822_read_avg_mv(bat->temp_chan, &mv))
+		error = -ENODATA;
+	else
+		temp = pm822_ntc_mv_to_deci_c(mv);
 
-	return pm822_ntc_mv_to_deci_c(mv);
+	guard(mutex)(&bat->lock);
+	bat->temp_deci_c = temp;
+	bat->temp_error = error;
+
+	return temp;
 }
 
 /* Find out where to start: the last value before the reboot, if it is possible */
@@ -337,7 +347,7 @@ static int pm822_battery_start(struct pm822_battery *bat)
 		return ret;
 
 	uv = mv * 1000;
-	bat->temp_deci_c = pm822_read_temp(bat);
+	pm822_update_temp(bat);
 	bat->status = pm822_get_charger_status(bat);
 	bat->saved = -1;
 
@@ -378,11 +388,12 @@ static bool pm822_battery_sample(struct pm822_battery *bat)
 	int mv, uv, temp, status, capacity, uohm;
 	bool changed, empty, external;
 
+	/* First, as the charger must not rely on an old value */
+	temp = pm822_update_temp(bat);
 	if (pm822_read_avg_mv(bat->vbat_chan, &mv) < 0)
 		return false;
 
 	uv = mv * 1000;
-	temp = pm822_read_temp(bat);
 	status = pm822_get_charger_status(bat);
 	/* If the charger is stopped, the system runs from the battery */
 	external = status == POWER_SUPPLY_STATUS_CHARGING ||
@@ -433,7 +444,6 @@ static bool pm822_battery_sample(struct pm822_battery *bat)
 	bat->vbat_uv = uv;
 	bat->ocv_uv = pm822_soc_to_uv(m, m->soc);
 	bat->current_ua = -m->current_ua;
-	bat->temp_deci_c = temp;
 	bat->capacity = capacity;
 	bat->status = status;
 	mutex_unlock(&bat->lock);
@@ -475,7 +485,9 @@ static int pm822_battery_get_property(struct power_supply *psy,
 		val->intval = bat->status;
 		break;
 	case POWER_SUPPLY_PROP_HEALTH:
-		if (bat->temp_deci_c > 450)
+		if (bat->temp_error)
+			val->intval = POWER_SUPPLY_HEALTH_UNKNOWN;
+		else if (bat->temp_deci_c > 450)
 			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
 		else if (bat->temp_deci_c < 0)
 			val->intval = POWER_SUPPLY_HEALTH_COLD;
@@ -514,6 +526,10 @@ static int pm822_battery_get_property(struct power_supply *psy,
 			      bat->bat_info->charge_full_design_uah : 3600000;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
+		if (bat->temp_error) {
+			mutex_unlock(&bat->lock);
+			return bat->temp_error;
+		}
 		val->intval = bat->temp_deci_c;
 		break;
 	default:
@@ -609,7 +625,7 @@ static int pm822_battery_probe(struct platform_device *pdev)
 	}
 
 	/* The charger may ask for it as soon as the battery is registered */
-	bat->temp_deci_c = pm822_read_temp(bat);
+	pm822_update_temp(bat);
 
 	psy_cfg.drv_data = bat;
 	psy_cfg.fwnode = dev_fwnode(dev);
