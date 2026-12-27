@@ -113,7 +113,14 @@
 /* Battery temperature limits, in units of 0.1 degrees Celsius */
 #define SMB328_TEMP_MIN_DECI_C			0
 #define SMB328_TEMP_MAX_DECI_C			450
-#define SMB328_TEMP_HYST_DECI_C			30
+#define SMB328_TEMP_MIN_HYST_DECI_C		30
+#define SMB328_TEMP_MAX_HYST_DECI_C		50
+/* Charge slowly below the first, and only to a lower voltage from the second */
+#define SMB328_TEMP_COOL_DECI_C			100
+#define SMB328_TEMP_WARM_DECI_C			450
+#define SMB328_TEMP_ZONE_HYST_DECI_C		20
+#define SMB328_COOL_FAST_UA			500000
+#define SMB328_WARM_FLOAT_UV			4100000
 #define SMB328_TEMP_POLL_MS			60000
 /* Time to get from the alarm to the check, including the resume */
 #define SMB328_TEMP_WAKE_MS			5000
@@ -140,7 +147,7 @@ struct smb328_charger {
 
 	enum smb328_cable_state cable;
 	bool otg_enabled;
-	/* Charging is only allowed while this is POWER_SUPPLY_HEALTH_GOOD */
+	/* Decides whether and how to charge */
 	int temp_health;
 	int temp_min_deci_c;
 	int temp_max_deci_c;
@@ -255,6 +262,31 @@ static u8 smb328_encode_float_voltage(u32 uv)
 	return ((mv - 3500) / 20) + 2;
 }
 
+static bool smb328_temp_allows_charging(struct smb328_charger *chg)
+{
+	return chg->temp_health == POWER_SUPPLY_HEALTH_GOOD ||
+	       chg->temp_health == POWER_SUPPLY_HEALTH_COOL ||
+	       chg->temp_health == POWER_SUPPLY_HEALTH_WARM;
+}
+
+static u32 smb328_float_voltage(struct smb328_charger *chg)
+{
+	if (chg->temp_health == POWER_SUPPLY_HEALTH_WARM)
+		return min(chg->float_voltage_uv, SMB328_WARM_FLOAT_UV);
+
+	return chg->float_voltage_uv;
+}
+
+static u32 smb328_fast_current(struct smb328_charger *chg)
+{
+	u32 ua = min(chg->fast_current_ua, chg->max_fast_current_ua);
+
+	if (chg->temp_health == POWER_SUPPLY_HEALTH_COOL)
+		return min(ua, SMB328_COOL_FAST_UA);
+
+	return ua;
+}
+
 static int smb328_configure_charger_locked(struct smb328_charger *chg)
 {
 	u8 float_code, term_code, inlim_code, fast_code, usb_mode;
@@ -266,7 +298,7 @@ static int smb328_configure_charger_locked(struct smb328_charger *chg)
 
 	/* Never enable charging while OTG boost is active or cable is absent */
 	if (chg->otg_enabled || chg->cable == SMB328_CABLE_NONE ||
-	    chg->temp_health != POWER_SUPPLY_HEALTH_GOOD) {
+	    !smb328_temp_allows_charging(chg)) {
 		ret = smb328_disable_charging_locked(chg);
 		goto out_lock;
 	}
@@ -288,7 +320,7 @@ static int smb328_configure_charger_locked(struct smb328_charger *chg)
 		goto out_disable;
 
 	/* Program float voltage (hard-clamped <= 4.33 V) */
-	float_code = smb328_encode_float_voltage(chg->float_voltage_uv);
+	float_code = smb328_encode_float_voltage(smb328_float_voltage(chg));
 	ret = smb328_write_verify(chg, SMB328_REG_FLOAT_VOLTAGE,
 				  SMB328_FLOAT_VOLT_MASK,
 				  float_code << SMB328_FLOAT_VOLT_SHIFT);
@@ -319,8 +351,7 @@ static int smb328_configure_charger_locked(struct smb328_charger *chg)
 		goto out_disable;
 
 	/* Program fast charge current */
-	fast_code = smb328_encode_current_step(
-		min(chg->fast_current_ua, chg->max_fast_current_ua));
+	fast_code = smb328_encode_current_step(smb328_fast_current(chg));
 	ret = smb328_write_verify(chg, SMB328_REG_CHARGE_CURRENT,
 				  SMB328_FCC_MASK,
 				  fast_code << SMB328_FCC_SHIFT);
@@ -372,17 +403,33 @@ static int smb328_temp_to_health(struct smb328_charger *chg, int temp)
 {
 	int min = chg->temp_min_deci_c;
 	int max = chg->temp_max_deci_c;
+	int cool = SMB328_TEMP_COOL_DECI_C;
+	int warm = SMB328_TEMP_WARM_DECI_C;
 
-	/* Do not start again right after the battery is back within the limits */
-	if (chg->temp_health == POWER_SUPPLY_HEALTH_COLD)
-		min += SMB328_TEMP_HYST_DECI_C - 1;
-	else if (chg->temp_health == POWER_SUPPLY_HEALTH_OVERHEAT)
-		max -= SMB328_TEMP_HYST_DECI_C - 1;
+	/* Do not go back right after the temperature has crossed a limit */
+	switch (chg->temp_health) {
+	case POWER_SUPPLY_HEALTH_COLD:
+		min += SMB328_TEMP_MIN_HYST_DECI_C - 1;
+		fallthrough;
+	case POWER_SUPPLY_HEALTH_COOL:
+		cool += SMB328_TEMP_ZONE_HYST_DECI_C;
+		break;
+	case POWER_SUPPLY_HEALTH_OVERHEAT:
+		max -= SMB328_TEMP_MAX_HYST_DECI_C - 1;
+		fallthrough;
+	case POWER_SUPPLY_HEALTH_WARM:
+		warm -= SMB328_TEMP_ZONE_HYST_DECI_C;
+		break;
+	}
 
 	if (temp >= max)
 		return POWER_SUPPLY_HEALTH_OVERHEAT;
 	if (temp <= min)
 		return POWER_SUPPLY_HEALTH_COLD;
+	if (temp >= warm)
+		return POWER_SUPPLY_HEALTH_WARM;
+	if (temp < cool)
+		return POWER_SUPPLY_HEALTH_COOL;
 
 	return POWER_SUPPLY_HEALTH_GOOD;
 }
@@ -407,12 +454,14 @@ static bool smb328_check_temp(struct smb328_charger *chg)
 	if (health == chg->temp_health)
 		return false;
 
+	chg->temp_health = health;
 	if (ret > 0)
 		dev_info(chg->dev, "battery at %d dC, charging %s\n", val.intval,
+			 health == POWER_SUPPLY_HEALTH_COOL ? "slowly" :
+			 health == POWER_SUPPLY_HEALTH_WARM ? "to a lower voltage" :
 			 health == POWER_SUPPLY_HEALTH_GOOD ? "allowed" : "stopped");
 	else
 		dev_warn(chg->dev, "battery temperature unknown, charging stopped\n");
-	chg->temp_health = health;
 
 	return true;
 }
@@ -445,6 +494,9 @@ static void smb328_temp_work(struct work_struct *work)
 	changed = smb328_check_temp(chg);
 
 	mutex_lock(&chg->lock);
+	/* It may have finished at the lower voltage, so start from the beginning */
+	if (changed && !smb328_set_writable(chg, true))
+		smb328_disable_charging_locked(chg);
 	/* Try again if the charger did not respond, or it may still be on */
 	if (changed || chg->config_failed)
 		chg->config_failed = smb328_configure_charger_locked(chg) < 0;
@@ -608,7 +660,7 @@ static int smb328_get_status(struct smb328_charger *chg, int *status)
 		return 0;
 	}
 
-	if (chg->temp_health != POWER_SUPPLY_HEALTH_GOOD) {
+	if (!smb328_temp_allows_charging(chg)) {
 		*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		return 0;
 	}
@@ -618,7 +670,10 @@ static int smb328_get_status(struct smb328_charger *chg, int *status)
 		return ret;
 
 	if (stat_c & SMB328_STAT_C_TERM_MASK) {
-		*status = POWER_SUPPLY_STATUS_FULL;
+		/* The battery is not full at the lower voltage */
+		*status = chg->temp_health == POWER_SUPPLY_HEALTH_WARM ?
+			  POWER_SUPPLY_STATUS_NOT_CHARGING :
+			  POWER_SUPPLY_STATUS_FULL;
 	} else if (stat_c & SMB328_STAT_C_CHG_ENABLED) {
 		if ((stat_c & SMB328_STAT_C_HOLDOFF_MASK) ||
 		    !(stat_c & SMB328_STAT_C_CHG_PHASE_MASK))
@@ -711,6 +766,9 @@ static int smb328_get_property(struct power_supply *psy,
 		return 0;
 
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		val->intval = smb328_float_voltage(chg);
+		return 0;
+
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
 		val->intval = chg->float_voltage_uv;
 		return 0;
