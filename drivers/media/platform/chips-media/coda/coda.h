@@ -26,7 +26,7 @@
 
 #include "coda_regs.h"
 
-#define CODA_MAX_FRAMEBUFFERS	19
+#define CODA_MAX_FRAMEBUFFERS	31
 #define FMO_SLICE_SAVE_BUF_SIZE	(32)
 
 /*
@@ -255,6 +255,7 @@ struct coda_ctx {
 	struct v4l2_ctrl		*mpeg4_profile_ctrl;
 	struct v4l2_ctrl		*mpeg4_level_ctrl;
 	struct v4l2_ctrl		*mb_err_cnt_ctrl;
+	struct v4l2_ctrl		*min_buffers_ctrl;
 	struct v4l2_fh			fh;
 	int				gopcounter;
 	int				runcounter;
@@ -287,6 +288,8 @@ struct coda_ctx {
 	struct dentry			*debugfs_entry;
 	bool				use_bit;
 	bool				use_vdoa;
+	bool				direct_dpb;
+	atomic_t			dpb_release_mask;
 	struct vdoa_ctx			*vdoa;
 	/*
 	 * wakeup mutex used to serialize encoder stop command and finish_run,

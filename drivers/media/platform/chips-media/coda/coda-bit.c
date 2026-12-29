@@ -482,6 +482,84 @@ static void coda_free_framebuffers(struct coda_ctx *ctx)
 		coda_free_aux_buf(ctx->dev, &ctx->internal_frames[i].buf);
 }
 
+static int coda_alloc_direct_framebuffers(struct coda_ctx *ctx,
+					  struct coda_q_data *q_data,
+					  struct vb2_queue *dst_vq)
+{
+	struct coda_dev *dev = ctx->dev;
+	unsigned int num_bufs = vb2_get_num_buffers(dst_vq);
+	unsigned int w = round_up(q_data->rect.width, 16);
+	unsigned int h = round_up(q_data->rect.height, 16);
+	unsigned int ysize = w * h;
+	unsigned int i;
+	int ret;
+
+	if (q_data->bytesperline != w)
+		return -EINVAL;
+
+	for (i = 0; i < num_bufs; i++) {
+		struct vb2_buffer *vb = vb2_get_buffer(dst_vq, i);
+
+		if (!vb || vb2_plane_size(vb, 0) < ysize + ysize / 2)
+			return -EINVAL;
+	}
+
+	/* Allocate only mvcol buffers; YUV lives directly in capture buffers */
+	for (i = 0; i < num_bufs; i++) {
+		char *name;
+
+		if (ctx->codec->src_fourcc != V4L2_PIX_FMT_H264 &&
+		    !(ctx->codec->src_fourcc == V4L2_PIX_FMT_MPEG4 && i == 0))
+			continue;
+
+		name = kasprintf(GFP_KERNEL, "mvcol%u", i);
+		if (!name) {
+			coda_free_framebuffers(ctx);
+			return -ENOMEM;
+		}
+		ret = coda_alloc_context_buf(ctx, &ctx->internal_frames[i].buf,
+					     ysize / 4, name);
+		kfree(name);
+		if (ret < 0) {
+			coda_free_framebuffers(ctx);
+			return ret;
+		}
+	}
+
+	ctx->num_internal_frames = num_bufs;
+	ctx->frm_dis_flg = 0;
+	for (i = 0; i < num_bufs; i++) {
+		struct vb2_buffer *vb = vb2_get_buffer(dst_vq, i);
+		u32 y, cb, cr;
+
+		y = vb2_dma_contig_plane_dma_addr(vb, 0);
+		cb = y + ysize;
+		cr = y + ysize + ysize / 4;
+		if (q_data->fourcc == V4L2_PIX_FMT_YVU420)
+			swap(cb, cr);
+
+		coda_parabuf_write(ctx, i * 3 + 0, y);
+		coda_parabuf_write(ctx, i * 3 + 1, cb);
+		coda_parabuf_write(ctx, i * 3 + 2, cr);
+
+		if (ctx->codec->src_fourcc == V4L2_PIX_FMT_H264)
+			coda_parabuf_write(ctx, 96 + i,
+					   ctx->internal_frames[i].buf.paddr);
+		if (ctx->codec->src_fourcc == V4L2_PIX_FMT_MPEG4 && i == 0)
+			coda_parabuf_write(ctx, 97,
+					   ctx->internal_frames[0].buf.paddr);
+
+		if (vb->state != VB2_BUF_STATE_ACTIVE)
+			ctx->frm_dis_flg |= BIT(i);
+	}
+
+	atomic_set(&ctx->dpb_release_mask, 0);
+	coda_write(dev, ctx->frm_dis_flg,
+		   CODA_REG_BIT_FRM_DIS_FLG(ctx->reg_idx));
+
+	return 0;
+}
+
 static int coda_alloc_framebuffers(struct coda_ctx *ctx,
 				   struct coda_q_data *q_data, u32 fourcc)
 {
@@ -2034,6 +2112,14 @@ static int __coda_decoder_seq_init(struct coda_ctx *ctx)
 		return -EINVAL;
 	}
 
+	if (dev->devtype->product == CODA_7542 && ctx->min_buffers_ctrl &&
+	    src_fourcc != V4L2_PIX_FMT_JPEG) {
+		u32 min_bufs = min_t(u32, ctx->num_internal_frames + 1,
+				     CODA_MAX_FRAMEBUFFERS);
+
+		v4l2_ctrl_s_ctrl(ctx->min_buffers_ctrl, min_bufs);
+	}
+
 	if (src_fourcc == V4L2_PIX_FMT_H264) {
 		u32 left_right;
 		u32 top_bottom;
@@ -2107,10 +2193,34 @@ static int __coda_start_decoding(struct coda_ctx *ctx)
 
 	coda_write(dev, ctx->parabuf.paddr, CODA_REG_BIT_PARA_BUF_ADDR);
 
-	ret = coda_alloc_framebuffers(ctx, q_data_dst, src_fourcc);
-	if (ret < 0) {
-		v4l2_err(&dev->v4l2_dev, "failed to allocate framebuffers\n");
-		return ret;
+	ctx->direct_dpb = false;
+	if (dev->devtype->product == CODA_7542 &&
+	    !ctx->params.rot_mode &&
+	    src_fourcc != V4L2_PIX_FMT_JPEG &&
+	    (dst_fourcc == V4L2_PIX_FMT_NV12 ||
+	     dst_fourcc == V4L2_PIX_FMT_YUV420 ||
+	     dst_fourcc == V4L2_PIX_FMT_YVU420)) {
+		struct vb2_queue *dst_vq =
+			v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
+					V4L2_BUF_TYPE_VIDEO_CAPTURE);
+		unsigned int num_dst_bufs = vb2_get_num_buffers(dst_vq);
+
+		if (num_dst_bufs >= ctx->num_internal_frames + 1 &&
+		    num_dst_bufs <= CODA_MAX_FRAMEBUFFERS &&
+		    !coda_alloc_direct_framebuffers(ctx, q_data_dst, dst_vq)) {
+			ctx->direct_dpb = true;
+			coda_dbg(1, ctx, "using direct DPB (%u buffers)\n",
+				 num_dst_bufs);
+		}
+	}
+
+	if (!ctx->direct_dpb) {
+		ret = coda_alloc_framebuffers(ctx, q_data_dst, src_fourcc);
+		if (ret < 0) {
+			v4l2_err(&dev->v4l2_dev,
+				 "failed to allocate framebuffers\n");
+			return ret;
+		}
 	}
 
 	/* Tell the decoder how many frame buffers we allocated. */
@@ -2230,9 +2340,12 @@ static int coda_prepare_decode(struct coda_ctx *ctx)
 	if (dev->devtype->product == CODA_960)
 		coda_set_gdi_regs(ctx);
 
-	if (ctx->use_vdoa &&
-	    ctx->display_idx >= 0 &&
-	    ctx->display_idx < ctx->num_internal_frames) {
+	if (ctx->direct_dpb) {
+		ctx->frm_dis_flg &= ~atomic_xchg(&ctx->dpb_release_mask, 0);
+		rot_mode = 0;
+	} else if (ctx->use_vdoa &&
+		   ctx->display_idx >= 0 &&
+		   ctx->display_idx < ctx->num_internal_frames) {
 		vdoa_device_run(ctx->vdoa,
 				vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0),
 				ctx->internal_frames[ctx->display_idx].buf.paddr);
@@ -2452,7 +2565,8 @@ static void coda_finish_decode(struct coda_ctx *ctx)
 				     CODA_REG_BIT_FRM_DIS_FLG(ctx->reg_idx));
 
 	/* The previous display frame was copied out and can be overwritten */
-	if (ctx->display_idx >= 0 &&
+	if (!ctx->direct_dpb &&
+	    ctx->display_idx >= 0 &&
 	    ctx->display_idx < ctx->num_internal_frames) {
 		ctx->frm_dis_flg &= ~(1 << ctx->display_idx);
 		coda_write(dev, ctx->frm_dis_flg,
@@ -2548,14 +2662,22 @@ static void coda_finish_decode(struct coda_ctx *ctx)
 			 display_idx);
 	}
 
-	/* If a frame was copied out, return it */
-	if (ctx->display_idx >= 0 &&
-	    ctx->display_idx < ctx->num_internal_frames) {
+	/* Return the ready frame (immediately in direct DPB mode, or via rotator) */
+	if ((ctx->direct_dpb ? display_idx : ctx->display_idx) >= 0 &&
+	    (ctx->direct_dpb ? display_idx : ctx->display_idx) <
+	    ctx->num_internal_frames) {
+		int ready_idx = ctx->direct_dpb ? display_idx : ctx->display_idx;
 		struct coda_internal_frame *ready_frame;
 
-		ready_frame = &ctx->internal_frames[ctx->display_idx];
+		ready_frame = &ctx->internal_frames[ready_idx];
 
-		dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+		if (ctx->direct_dpb)
+			dst_buf = v4l2_m2m_dst_buf_remove_by_idx(ctx->fh.m2m_ctx,
+								 ready_idx);
+		else
+			dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+		if (!dst_buf)
+			goto out_fill;
 		dst_buf->sequence = ctx->osequence++;
 
 		dst_buf->field = V4L2_FIELD_NONE;
@@ -2612,6 +2734,15 @@ static void coda_finish_decode(struct coda_ctx *ctx)
 				 (dst_buf->flags & V4L2_BUF_FLAG_LAST) ?
 				 " (last)" : "");
 		}
+	} else if (ctx->direct_dpb && display_idx == -1 &&
+		   (ctx->bit_stream_param & CODA_BIT_STREAM_END_FLAG)) {
+		dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+		if (dst_buf) {
+			dst_buf->sequence = ctx->osequence++;
+			dst_buf->flags |= V4L2_BUF_FLAG_LAST;
+			vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
+			coda_m2m_buf_done(ctx, dst_buf, VB2_BUF_STATE_DONE);
+		}
 	} else {
 		if (decoded_frame) {
 			coda_dbg(1, ctx, "job finished: decoded %c frame %u, no frame returned (%d)\n",
@@ -2624,8 +2755,9 @@ static void coda_finish_decode(struct coda_ctx *ctx)
 		}
 	}
 
+out_fill:
 	/* The rotator will copy the current display frame next time */
-	ctx->display_idx = display_idx;
+	ctx->display_idx = ctx->direct_dpb ? -1 : display_idx;
 
 	/*
 	 * The current decode run might have brought the bitstream fill level

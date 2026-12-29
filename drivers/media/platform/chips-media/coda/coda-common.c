@@ -1761,6 +1761,19 @@ static int coda_job_ready(void *m2m_priv)
 			return 0;
 		}
 
+		if (ctx->direct_dpb && !stream_end) {
+			u32 pending = ctx->frm_dis_flg &
+				      ~atomic_read(&ctx->dpb_release_mask);
+
+			if (hweight32(pending) >= ctx->num_internal_frames) {
+				coda_dbg(1, ctx,
+					 "not ready: all direct DPB buffers in use: %u/%d (0x%x)\n",
+					 hweight32(pending),
+					 ctx->num_internal_frames, pending);
+				return 0;
+			}
+		}
+
 		if (ctx->hold && !src_bufs) {
 			coda_dbg(1, ctx,
 				 "not ready: on hold for more buffers.\n");
@@ -2085,6 +2098,10 @@ static void coda_buf_queue(struct vb2_buffer *vb)
 		if ((ctx->inst_type == CODA_INST_ENCODER || !ctx->use_bit) &&
 		    vq->type == V4L2_BUF_TYPE_VIDEO_OUTPUT)
 			vbuf->sequence = ctx->qsequence++;
+		if (vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE && ctx->direct_dpb) {
+			atomic_or(BIT(vb->index), &ctx->dpb_release_mask);
+			ctx->hold = false;
+		}
 		v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
 	}
 }
@@ -2321,6 +2338,8 @@ static void coda_stop_streaming(struct vb2_queue *q)
 		ctx->runcounter = 0;
 		ctx->aborting = 0;
 		ctx->hold = false;
+		ctx->direct_dpb = false;
+		atomic_set(&ctx->dpb_release_mask, 0);
 	}
 
 	if (!ctx->streamon_out && !ctx->streamon_cap)
@@ -2709,9 +2728,10 @@ static int coda_ctrls_setup(struct coda_ctx *ctx)
 		else
 			coda_encode_ctrls(ctx);
 	} else {
-		v4l2_ctrl_new_std(&ctx->ctrls, &coda_ctrl_ops,
-				  V4L2_CID_MIN_BUFFERS_FOR_CAPTURE,
-				  1, 1, 1, 1);
+		ctx->min_buffers_ctrl =
+			v4l2_ctrl_new_std(&ctx->ctrls, NULL,
+					  V4L2_CID_MIN_BUFFERS_FOR_CAPTURE,
+					  1, CODA_MAX_FRAMEBUFFERS, 1, 1);
 		if (ctx->cvd->src_formats[0] == V4L2_PIX_FMT_H264) {
 			coda_decode_ctrls(ctx);
 			/* only tested on CODA7542 */
