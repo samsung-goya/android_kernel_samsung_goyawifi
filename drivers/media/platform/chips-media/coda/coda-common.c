@@ -2171,9 +2171,10 @@ static int coda_start_streaming(struct vb2_queue *q, unsigned int count)
 		 * Check the first input JPEG buffer to determine chroma
 		 * subsampling.
 		 */
-		if (q_data_src->fourcc == V4L2_PIX_FMT_JPEG) {
+		if (!ctx->use_bit && q_data_src->fourcc == V4L2_PIX_FMT_JPEG) {
 			buf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
-			coda_jpeg_decode_header(ctx, &buf->vb2_buf);
+			if (buf)
+				coda_jpeg_decode_header(ctx, &buf->vb2_buf);
 			/*
 			 * We have to start streaming even if the first buffer
 			 * does not contain a valid JPEG image. The error will
