@@ -9,11 +9,14 @@
 #include <linux/auxiliary_bus.h>
 #include <linux/container_of.h>
 #include <linux/dev_printk.h>
+#include <linux/devfreq.h>
 #include <linux/device.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_qos.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 
@@ -22,6 +25,8 @@
 #define PXA988_VCC_MAIN_VL0_UV	1025000
 #define PXA988_VCC_MAIN_VL2_UV	1100000
 #define PXA988_VCC_MAIN_MAX_UV	1400000
+
+#define PXA988_DDR_VPU_MIN_KHZ	533000
 
 /* VPU, GPU, ISP; shared by all islands, serialized by the regmap lock */
 #define APMU_PWR_CTRL_REG	0xd8
@@ -47,6 +52,10 @@ struct pxa988_pd_ctrl {
 	struct regulator *vcc_main;
 	struct mutex vcc_lock; /* Serializes vcc_main active_mask votes */
 	unsigned long vcc_active_mask;
+	struct devfreq *ddr_devfreq;
+	struct dev_pm_qos_request ddr_qos_req;
+	struct mutex ddr_lock; /* Serializes ddr_active_mask votes */
+	unsigned long ddr_active_mask;
 };
 
 struct pxa988_pd_data {
@@ -54,6 +63,7 @@ struct pxa988_pd_data {
 	u32 pwr_state;
 	u32 hw_mode;
 	u32 min_uv;
+	u32 ddr_min_khz;
 	u8 id;
 	bool keep_on;
 };
@@ -97,6 +107,34 @@ static int pxa988_pd_vcc_vote(struct pxa988_pd *pd, bool enable)
 	return ret;
 }
 
+static struct pxa988_pd domains[NR_DOMAINS];
+
+static int pxa988_pd_ddr_vote(struct pxa988_pd *pd, bool enable)
+{
+	struct pxa988_pd_ctrl *ctrl = pd->ctrl;
+	u32 min_khz = 0;
+	int i, ret;
+
+	if (!ctrl->ddr_devfreq || !pd->data.ddr_min_khz)
+		return 0;
+
+	mutex_lock(&ctrl->ddr_lock);
+	if (enable)
+		ctrl->ddr_active_mask |= BIT(pd->data.id);
+	else
+		ctrl->ddr_active_mask &= ~BIT(pd->data.id);
+
+	for (i = 0; i < NR_DOMAINS; i++) {
+		if (ctrl->ddr_active_mask & BIT(i))
+			min_khz = max(min_khz, domains[i].data.ddr_min_khz);
+	}
+
+	ret = dev_pm_qos_update_request(&ctrl->ddr_qos_req, min_khz);
+	mutex_unlock(&ctrl->ddr_lock);
+
+	return ret < 0 ? ret : 0;
+}
+
 static int pxa988_pd_power_on(struct generic_pm_domain *genpd)
 {
 	struct pxa988_pd *pd = to_pxa988_pd(genpd);
@@ -112,6 +150,14 @@ static int pxa988_pd_power_on(struct generic_pm_domain *genpd)
 		return ret;
 	}
 
+	ret = pxa988_pd_ddr_vote(pd, true);
+	if (ret) {
+		dev_err(ctrl->dev, "failed to raise DDR floor for '%s': %d\n",
+			pd->genpd.name, ret);
+		pxa988_pd_vcc_vote(pd, false);
+		return ret;
+	}
+
 	regmap_set_bits(ctrl->base, data->reg_clk_res_ctrl, data->hw_mode);
 	regmap_write(ctrl->base, APMU_PWR_BLK_TMR_REG, PWR_BLK_TMR_DEFAULT);
 	regmap_set_bits(ctrl->base, APMU_PWR_CTRL_REG, data->pwr_state);
@@ -123,6 +169,7 @@ static int pxa988_pd_power_on(struct generic_pm_domain *genpd)
 	if (ret == -ETIMEDOUT) {
 		dev_err(ctrl->dev, "timed out powering on domain '%s'\n",
 			pd->genpd.name);
+		pxa988_pd_ddr_vote(pd, false);
 		pxa988_pd_vcc_vote(pd, false);
 	}
 
@@ -150,8 +197,10 @@ static int pxa988_pd_power_off(struct generic_pm_domain *genpd)
 	}
 
 	ret = regmap_clear_bits(ctrl->base, data->reg_clk_res_ctrl, data->hw_mode);
-	if (!ret)
+	if (!ret) {
+		pxa988_pd_ddr_vote(pd, false);
 		pxa988_pd_vcc_vote(pd, false);
+	}
 
 	return ret;
 }
@@ -162,7 +211,7 @@ static int pxa988_dsi_nop(struct generic_pm_domain *genpd)
 	return 0;
 }
 
-#define DOMAIN(_id, _name, ctrl, mode, state, _min_uv) \
+#define DOMAIN(_id, _name, ctrl, mode, state, _min_uv, _ddr_min_khz) \
 	[_id] = { \
 		.data = { \
 			.id = _id, \
@@ -170,6 +219,7 @@ static int pxa988_dsi_nop(struct generic_pm_domain *genpd)
 			.hw_mode = BIT(mode), \
 			.pwr_state = BIT(state), \
 			.min_uv = _min_uv, \
+			.ddr_min_khz = _ddr_min_khz, \
 		}, \
 		.genpd = { \
 			.name = _name, \
@@ -179,9 +229,10 @@ static int pxa988_dsi_nop(struct generic_pm_domain *genpd)
 	}
 
 static struct pxa988_pd domains[NR_DOMAINS] = {
-	DOMAIN(PXA988_POWER_DOMAIN_GPU, "gpu", 0xcc, 11, 0, PXA988_VCC_MAIN_VL2_UV),
-	DOMAIN(PXA988_POWER_DOMAIN_VPU, "vpu", 0xa4, 19, 2, PXA988_VCC_MAIN_VL2_UV),
-	DOMAIN(PXA988_POWER_DOMAIN_ISP, "isp", 0x38, 15, 4, 0),
+	DOMAIN(PXA988_POWER_DOMAIN_GPU, "gpu", 0xcc, 11, 0, PXA988_VCC_MAIN_VL2_UV, 0),
+	DOMAIN(PXA988_POWER_DOMAIN_VPU, "vpu", 0xa4, 19, 2, PXA988_VCC_MAIN_VL2_UV,
+	       PXA988_DDR_VPU_MIN_KHZ),
+	DOMAIN(PXA988_POWER_DOMAIN_ISP, "isp", 0x38, 15, 4, 0, 0),
 	[PXA988_POWER_DOMAIN_DSI] = {
 		.genpd = {
 			.name = "dsi",
@@ -254,6 +305,11 @@ static void pxa988_pd_regulator_disable(void *data)
 	regulator_disable(data);
 }
 
+static void pxa988_pd_ddr_qos_remove(void *data)
+{
+	dev_pm_qos_remove_request(data);
+}
+
 static int pxa988_pd_probe(struct auxiliary_device *auxdev,
 			   const struct auxiliary_device_id *aux_id)
 {
@@ -266,6 +322,7 @@ static int pxa988_pd_probe(struct auxiliary_device *auxdev,
 		return -ENOMEM;
 
 	mutex_init(&ctrl->vcc_lock);
+	mutex_init(&ctrl->ddr_lock);
 	auxiliary_set_drvdata(auxdev, ctrl);
 
 	ctrl->base = syscon_node_to_regmap(dev->parent->of_node);
@@ -287,6 +344,35 @@ static int pxa988_pd_probe(struct auxiliary_device *auxdev,
 					       ctrl->vcc_main);
 		if (ret)
 			return ret;
+	}
+
+	if (IS_ENABLED(CONFIG_PM_DEVFREQ)) {
+		struct device_node *ddr_np;
+
+		ddr_np = of_parse_phandle(dev->parent->of_node, "devfreq", 0);
+		if (ddr_np) {
+			bool avail = of_device_is_available(ddr_np);
+			struct devfreq *df = avail ? devfreq_get_devfreq_by_node(ddr_np)
+						   : ERR_PTR(-ENODEV);
+
+			of_node_put(ddr_np);
+			if (IS_ERR(df)) {
+				if (PTR_ERR(df) != -ENODEV)
+					return dev_err_probe(dev, PTR_ERR(df),
+							     "failed to get DDR devfreq\n");
+			} else {
+				ret = dev_pm_qos_add_request(df->dev.parent, &ctrl->ddr_qos_req,
+							     DEV_PM_QOS_MIN_FREQUENCY, 0);
+				if (ret < 0)
+					return dev_err_probe(dev, ret,
+							     "failed to add DDR PM QoS request\n");
+				ctrl->ddr_devfreq = df;
+				ret = devm_add_action_or_reset(dev, pxa988_pd_ddr_qos_remove,
+							       &ctrl->ddr_qos_req);
+				if (ret)
+					return ret;
+			}
+		}
 	}
 
 	ctrl->dev = dev;
