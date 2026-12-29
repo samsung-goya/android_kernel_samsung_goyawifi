@@ -355,6 +355,7 @@
 				reg = <0x82800 0x1000>;
 				#clock-cells = <1>;
 				#power-domain-cells = <1>;
+				devfreq = <&ddr>;
 			};
 
 			ciu: system-controller@82c00 {
