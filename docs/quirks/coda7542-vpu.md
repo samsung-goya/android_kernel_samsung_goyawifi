@@ -1,6 +1,6 @@
-# CODA7542 VPU Quirks & Notes
+# CODA7542 VPU quirks & notes
 
-## Registered V4L2 M2M Devices
+## Registered V4L2 M2M devices
 
 | Device | Function | Input (OUTPUT) | Output (CAPTURE) | Bounds |
 | :--- | :--- | :--- | :--- | :--- |
@@ -9,7 +9,7 @@
 | `/dev/video2` | `coda-video-encoder` | `NV12`, `YU12`, `YV12` | `H264`, `MPG4` | `48×16` – `1920×1088` |
 | `/dev/video3` | `coda-video-decoder` | `H264`, `MPG2`, `MPG4` | `NV12`, `YU12`, `YV12` | `48×16` – `1920×1088` |
 
-## Hardware & Firmware Quirks
+## Hardware & firmware quirks
 - **DDR 533 MHz floor while VPU is active:** Hardware video decode uses very little CPU, so passive `pxa988-ddr` devfreq under `schedutil` can leave DDR at 312 MHz, causing frame drops on 1080p60 High-profile playback with live display + UI. `pxa988-power-controller` votes a 533 MHz DDR PM QoS floor while the VPU power domain is powered on.
 - **Direct-DPB vs rotator:** When `rot_mode == 0`, CODA7542 registers V4L2 capture buffers directly as DPB framebuffers (zero-copy, no rotator copy). Enabling hardware rotation or flip falls back to the rotator path.
 - **H.264 encoder `48×16` stall:** Encoding H.264 at the `48×16` minimum size stalls on P-frame motion estimation (`48×32` and `64×16` work). `MIN_W=48, MIN_H=16` is kept so decode and JPEG modes remain available.

@@ -1,4 +1,4 @@
-# Hardware Support (`goyawifi`)
+# Hardware support
 
 `goyawifi` is powered by the Marvell **PXA986** (PXA988 family) dual-core ARM Cortex-A9 SoC.
 
@@ -22,7 +22,7 @@
 | **Storage** | eMMC (SDH2), microSD (SDH0) | `sdhci-pxav3` |
 | **USB** | ChipIdea USB2 + PXA988 40LP PHY | Device/gadget mode only (silicon lacks Host mode); PHY/clock gated when unplugged |
 | **Watchdog & Reboot** | PXA988 PMU watchdog + 88PM822 poweroff | Always-on watchdog support, S-Boot recovery reboot handling |
-| **OP-TEE (Optional)** | TrustZone via `pxa986-samsung-goyawifi-optee.dtb` | PSCI sleep, L2 enable through OP-TEE, DDR firewall for Secure world |
+| **OP-TEE (Optional)** | TrustZone via `pxa986-samsung-goyawifi-optee.dtb` | [optee-goyawifi](https://github.com/samsung-goya/optee-goyawifi) — PSCI sleep, L2 enable through OP-TEE, DDR firewall for Secure world |
 
 ## Required Firmware
 
@@ -30,3 +30,6 @@
 | :--- | :--- | :--- |
 | **Wi-Fi / BT (SD8777)** | `mrvl/sd8777_uapsta.bin` | Built-in drivers request firmware ~0.5 s after boot; place in initramfs/ramdisk |
 | **VPU (CODA7542)** | `mrvl/coda7542_fw.bin` (or `vpu/vpu_fw_coda7542.bin`) | Tested with firmware `0.9.102` |
+| **GPS (Dubhe GNSS)** | `mrvl/gps-dubhe.bin` | Loaded over UART by `gnss-dubhe` |
+
+See [`docs/blobs/`](blobs/) for the pre-built firmware files and licensing terms.

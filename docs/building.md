@@ -1,4 +1,4 @@
-# Building (`goyawifi`)
+# Building
 
 Requires an `arm` cross-compiler (e.g., `arm-linux-gnu-` or `arm-linux-gnueabihf-`).
 
@@ -14,7 +14,7 @@ make O=out ARCH=arm CROSS_COMPILE=arm-linux-gnu- -j"$(nproc)" zImage dtbs
 
 - Kernel: `out/arch/arm/boot/zImage`
 - Standard DTB: `out/arch/arm/boot/dts/marvell/pxa986-samsung-goyawifi.dtb`
-- OP-TEE DTB: `out/arch/arm/boot/dts/marvell/pxa986-samsung-goyawifi-optee.dtb`
+- OP-TEE DTB: `out/arch/arm/boot/dts/marvell/pxa986-samsung-goyawifi-optee.dtb` (for [optee-goyawifi](https://github.com/samsung-goya/optee-goyawifi))
 
 ## Appended DTB
 

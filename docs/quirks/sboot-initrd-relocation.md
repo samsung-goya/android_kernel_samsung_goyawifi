@@ -1,4 +1,4 @@
-# S-Boot Low-RAM Initrd Relocation (`linux,initrd-relocate-addr`)
+# S-Boot low-RAM initrd relocation (`linux,initrd-relocate-addr`)
 
 ## Problem
 On `goyawifi` (PXA986), Samsung's stock S-Boot bootloader has three quirks when booting an Android `boot.img` with an appended DTB:

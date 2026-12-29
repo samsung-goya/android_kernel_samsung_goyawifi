@@ -1,8 +1,8 @@
-# PXA986 TrustZone: Hardware Protections (OP-TEE Variant)
+# PXA986 TrustZone: Hardware protections (OP-TEE)
 
-Measured on `goyawifi` (PXA986 A0, OP-TEE 4.11, Non-secure Linux 7.3).
+Measured on `goyawifi` (PXA986 A0, [OP-TEE 4.11](https://github.com/samsung-goya/optee-goyawifi), Non-secure Linux 7.3).
 
-## What the Hardware Protects
+## What the hardware protects
 
 | Resource | Behavior |
 | :--- | :--- |
@@ -12,7 +12,7 @@ Measured on `goyawifi` (PXA986 A0, OP-TEE 4.11, Non-secure Linux 7.3).
 | Fuses (`0xd4201400`) | Readable from Non-secure Linux (chip ID is unique, not secret) |
 | `CIU+0x5c` | `AXI2MC_CTRL` on PXA986 (not `SYSSEC_CTRL` as on PXA1088) |
 
-## DDR Firewall & DMA Caveat
+## DDR firewall & DMA caveat
 - OP-TEE fences its 8 MiB region at boot, locks the DMCU rules, and clears `CIU+0x40` bit 3 (which S-Boot leaves set). Non-secure CPU reads return zeros and writes are dropped.
 - **PDMA bypasses the firewall:** the PDMA engine is treated as Secure regardless of who programs it (secure DMA channels only exist on PXA1088).
 - Production configs disable `/dev/mem`, loadable modules, `kexec`, and `kprobes`, so root alone has no direct way to program DMA; a compromised kernel or replaced `boot.img` can still reach OP-TEE RAM.

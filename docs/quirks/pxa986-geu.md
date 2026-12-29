@@ -1,8 +1,8 @@
-# PXA986 GEU: Fuses, Built-in Key (RKEK) & RNG
+# PXA986 GEU: fuses, RKEK & RNG
 
 Measured on `goyawifi` (PXA986 A0) at `0xd4201000` from both OP-TEE and Linux.
 
-## What Was Observed
+## What was observed
 
 | Feature | Result |
 | :--- | :--- |

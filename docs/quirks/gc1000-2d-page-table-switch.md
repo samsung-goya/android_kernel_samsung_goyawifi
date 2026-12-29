@@ -1,4 +1,4 @@
-# GC1000 2D Pipe: Page Table Switch Ignored & 2D Behavior
+# GC1000 2D pipe: page table switch ignored & 2D behavior
 
 ## Problem
 On `goyawifi`'s Vivante GC1000 (rev `0x5037`), when a GPU job follows a 2D job from another process, it can draw into the **previous** process's memory (or freed kernel memory).
@@ -8,7 +8,7 @@ On `goyawifi`'s Vivante GC1000 (rev `0x5037`), when a GPU job follows a 2D job f
 ## Resolution
 `etnaviv_buffer_queue()` now selects the 3D pipe before loading `VIVS_MMUv2_CONFIGURATION` on MMUv2 cores that have both pipes, including when the current pipe is unknown (such as after suspend).
 
-## 2D Features & Behavior (For Userspace)
+## 2D features & behavior (userspace)
 Feature words: `e0286eed e9799eff be13b2d9 ca114080 0e0100a1 00000000`.
 
 - **Present:** 2D pipe, PE20, YUV420 scaler, fast scaler, A8 target, dither, YUV standard select, MMUv2.

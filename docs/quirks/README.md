@@ -1,4 +1,4 @@
-# Hardware & Silicon Quirks (`goyawifi`)
+# Hardware & silicon quirks
 
 Measured hardware behaviors, silicon limitations, and kernel workarounds for `goyawifi` (Marvell PXA986/PXA988).
 

@@ -1,4 +1,4 @@
-# `mmp-drm` Video Overlay: UI Blending
+# `mmp-drm` UI blending in overlay
 
 ## Hardware Behavior
 `LCD_SPU_DMA_CTRL1` (`0x194`) controls blending between the video overlay and the primary graphics plane:

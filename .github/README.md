@@ -10,7 +10,7 @@ Mainline-based Linux kernel (built on Android Common Kernel `android18-7.3` / Li
 - **Defconfig:** `arch/arm/configs/pxa988_defconfig`
 - **Device Trees:**
   - `arch/arm/boot/dts/marvell/pxa986-samsung-goyawifi.dtb` (standard S-Boot)
-  - `arch/arm/boot/dts/marvell/pxa986-samsung-goyawifi-optee.dtb` (booted via OP-TEE)
+  - `arch/arm/boot/dts/marvell/pxa986-samsung-goyawifi-optee.dtb` (booted via [OP-TEE](https://github.com/samsung-goya/optee-goyawifi))
 
 ## Quick Build
 
@@ -24,4 +24,5 @@ make O=out ARCH=arm CROSS_COMPILE=arm-linux-gnu- -j"$(nproc)" zImage dtbs
 - [**Hardware Support**](../docs/hardware.md) — Supported SoC blocks, peripherals, power management, and required firmware
 - [**Building**](../docs/building.md) — Kernel & DTB build instructions and appended-DTB packaging
 - [**Userspace Notes**](../docs/userspace.md) — Mesa `kmsro` override, display/VPU format selection, and firmware placement
+- [**Firmware Blobs**](../docs/blobs/) — Pre-built VPU, Wi-Fi/BT, and GPS firmware binaries with licensing terms
 - [**Hardware & Silicon Quirks**](../docs/quirks/) — Individual notes on SoC, GPU, display, VPU, USB, Wi-Fi/BT, and TrustZone quirks
