@@ -47,6 +47,7 @@
 #define LCD_PN_SEPXLCNT			0x013c
 
 #define LCD_SPU_DMA_CTRL0		0x0190
+#define  CFG_GAMMA_ENA			BIT(30)
 #define  CFG_ARBFAST_ENA		BIT(27)
 #define  CFG_DMAFORMAT_MASK		GENMASK(23, 20)
 #define  CFG_DMAFORMAT(fmt)		((fmt) << 20)
@@ -88,6 +89,16 @@
 #define  CFG_ALPHA_MODE_CFG		(0x2 << 16)
 #define  CFG_ALPHA(video)		((video) << 8)
 #define  LCD_DMA_CTRL1_DEFAULT		(0x20300081 | CFG_VSYNC_INV)
+
+#define LCD_SPU_SRAM_CTRL		0x0198
+#define  CFG_SRAM_WRITE			(0x2 << 14)
+#define  CFG_SRAM_GAMMA(channel)	((channel) << 8)	/* R, G, B */
+
+#define LCD_SPU_SRAM_WRDAT		0x019c
+
+#define LCD_SPU_SRAM_PARA1		0x01a4
+#define  CFG_CSB_256x8			BIT(13)	/* gamma table can be written */
+#define  CFG_PDWN256x8			BIT(5)	/* gamma table is powered down */
 
 #define LCD_CFG_SCLK_DIV		0x01a8
 #define  SCLK_SOURCE_SELECT_MASK	GENMASK(31, 30)
@@ -238,6 +249,8 @@
 #define DSI_LCD1_SLOT_CNT0		0x130
 #define DSI_LCD1_SLOT_CNT1		0x134
 
+#define MMP_GAMMA_SIZE			256
+
 struct mmp_dsi;
 
 struct mmp_plane {
@@ -261,7 +274,11 @@ struct mmp_drm {
 
 	struct mmp_dsi *dsi;
 	struct drm_pending_vblank_event *event;
-	u32 dma_ctrl1;		/* written together with the event */
+	/* These are written together with the event. */
+	u32 dma_ctrl1;
+	bool gamma_changed;
+	bool gamma_on;
+	u8 gamma[3][MMP_GAMMA_SIZE];
 	unsigned long dsi_bitclk_hz;
 };
 

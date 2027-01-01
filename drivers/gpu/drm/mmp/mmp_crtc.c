@@ -10,6 +10,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -31,6 +32,73 @@ static u32 mmp_crtc_dma_ctrl1(struct mmp_drm *mmp)
 		return LCD_DMA_CTRL1_DEFAULT | CFG_ALPHA_MODE_GRA;
 
 	return LCD_DMA_CTRL1_DEFAULT | CFG_ALPHA_MODE_CFG | CFG_ALPHA(0);
+}
+
+/* Takes over the table of a new state. Returns true if it is another one. */
+static bool mmp_crtc_set_gamma(struct mmp_drm *mmp,
+			       const struct drm_crtc_state *state)
+{
+	const struct drm_color_lut *lut;
+	bool changed = mmp->gamma_on != !!state->gamma_lut;
+	unsigned int i, c;
+
+	mmp->gamma_on = !!state->gamma_lut;
+	if (!mmp->gamma_on)
+		return changed;
+
+	lut = state->gamma_lut->data;
+	for (i = 0; i < MMP_GAMMA_SIZE; i++) {
+		const u8 rgb[3] = {
+			drm_color_lut_extract(lut[i].red, 8),
+			drm_color_lut_extract(lut[i].green, 8),
+			drm_color_lut_extract(lut[i].blue, 8),
+		};
+
+		for (c = 0; c < 3; c++) {
+			changed |= mmp->gamma[c][i] != rgb[c];
+			mmp->gamma[c][i] = rgb[c];
+		}
+	}
+
+	return changed;
+}
+
+/* The display must not show anything meanwhile. */
+static void mmp_crtc_load_gamma(struct mmp_drm *mmp)
+{
+	unsigned int i, c;
+	u32 ctrl0, para1;
+
+	mmp->gamma_changed = false;
+
+	ctrl0 = readl_relaxed(mmp->regs + LCD_SPU_DMA_CTRL0) & ~CFG_GAMMA_ENA;
+	writel(ctrl0, mmp->regs + LCD_SPU_DMA_CTRL0);
+	if (!mmp->gamma_on)
+		return;
+
+	para1 = readl_relaxed(mmp->regs + LCD_SPU_SRAM_PARA1);
+	para1 &= ~(CFG_CSB_256x8 | CFG_PDWN256x8);
+	writel(para1 | CFG_CSB_256x8, mmp->regs + LCD_SPU_SRAM_PARA1);
+
+	for (i = 0; i < MMP_GAMMA_SIZE; i++) {
+		for (c = 0; c < 3; c++) {
+			writel_relaxed(mmp->gamma[c][i],
+				       mmp->regs + LCD_SPU_SRAM_WRDAT);
+			writel_relaxed(CFG_SRAM_WRITE | CFG_SRAM_GAMMA(c) | i,
+				       mmp->regs + LCD_SPU_SRAM_CTRL);
+		}
+	}
+
+	writel(para1, mmp->regs + LCD_SPU_SRAM_PARA1);
+	writel(ctrl0 | CFG_GAMMA_ENA, mmp->regs + LCD_SPU_DMA_CTRL0);
+}
+
+/* Writes what does not wait for the next vsync by itself */
+static void mmp_crtc_write_unlatched(struct mmp_drm *mmp)
+{
+	writel(mmp->dma_ctrl1, mmp->regs + LCD_SPU_DMA_CTRL1);
+	if (mmp->gamma_changed)
+		mmp_crtc_load_gamma(mmp);
 }
 
 static void mmp_crtc_write_irq_ena(struct mmp_drm *mmp, u32 val)
@@ -90,7 +158,7 @@ irqreturn_t mmp_crtc_irq_handler(int irq, void *data)
 
 		spin_lock_irqsave(&mmp->drm.event_lock, flags);
 		if (mmp->event) {
-			writel(mmp->dma_ctrl1, mmp->regs + LCD_SPU_DMA_CTRL1);
+			mmp_crtc_write_unlatched(mmp);
 			drm_crtc_send_vblank_event(&mmp->crtc, mmp->event);
 			mmp->event = NULL;
 			drm_crtc_vblank_put(&mmp->crtc);
@@ -195,6 +263,10 @@ static void mmp_crtc_atomic_enable(struct drm_crtc *crtc,
 	val |= CFG_ARBFAST_ENA | CFG_GRA_HSMOOTH;
 	writel_relaxed(val, mmp->regs + LCD_SPU_DMA_CTRL0);
 
+	/* The table may be lost while the display is off. */
+	mmp_crtc_set_gamma(mmp, crtc->state);
+	mmp_crtc_load_gamma(mmp);
+
 	mmp_crtc_configure_sclk(mmp, mode, lanes, bpp);
 
 	hfp = mode->hsync_start - mode->hdisplay;
@@ -279,6 +351,19 @@ static void mmp_crtc_atomic_disable(struct drm_crtc *crtc,
 	clk_disable_unprepare(mmp->axi_clk);
 }
 
+static int mmp_crtc_atomic_check(struct drm_crtc *crtc,
+				 struct drm_atomic_commit *state)
+{
+	const struct drm_crtc_state *crtc_state =
+		drm_atomic_get_new_crtc_state(state, crtc);
+
+	if (crtc_state->gamma_lut &&
+	    drm_color_lut_size(crtc_state->gamma_lut) != MMP_GAMMA_SIZE)
+		return -EINVAL;
+
+	return 0;
+}
+
 static void mmp_crtc_atomic_begin(struct drm_crtc *crtc,
 				  struct drm_atomic_commit *state)
 {
@@ -286,15 +371,21 @@ static void mmp_crtc_atomic_begin(struct drm_crtc *crtc,
 	const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
 	unsigned int us;
 
+	/*
+	 * Userspace may turn the gamma table on or off because the new picture
+	 * has the same effect or lost it, so these must change together. A new
+	 * table instead of another is part of a fade, which must not stutter.
+	 */
 	if (readl_relaxed(mmp->regs + LCD_SPU_DMA_CTRL1) ==
-	    mmp_crtc_dma_ctrl1(mmp))
+	    mmp_crtc_dma_ctrl1(mmp) &&
+	    mmp->gamma_on == !!crtc->state->gamma_lut)
 		return;
 
 	/*
-	 * The planes change at the next vsync, but the blending changes at
-	 * once, so the interrupt at the end of the frame does that. Program
-	 * the planes after the blanking period, or they would be a frame
-	 * ahead of it.
+	 * The planes change at the next vsync, but the blending and the gamma
+	 * table change at once, so the interrupt at the end of the frame does
+	 * that. Program the planes after the blanking period, or they would be
+	 * a frame ahead of it.
 	 */
 	drm_crtc_wait_one_vblank(crtc);
 	us = DIV_ROUND_UP((mode->vtotal - mode->vdisplay) * mode->htotal * 1000,
@@ -307,30 +398,35 @@ static void mmp_crtc_atomic_flush(struct drm_crtc *crtc,
 {
 	struct mmp_drm *mmp = to_mmp_drm(crtc->dev);
 	struct drm_pending_vblank_event *event = crtc->state->event;
-	u32 dma_ctrl1 = mmp_crtc_dma_ctrl1(mmp);
 	unsigned long flags;
 
-	if (!event) {
-		writel(dma_ctrl1, mmp->regs + LCD_SPU_DMA_CTRL1);
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	mmp->dma_ctrl1 = mmp_crtc_dma_ctrl1(mmp);
+	if (crtc->state->color_mgmt_changed)
+		mmp->gamma_changed |= mmp_crtc_set_gamma(mmp, crtc->state);
+	if (!event)
+		mmp_crtc_write_unlatched(mmp);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	if (!event)
 		return;
-	}
 
 	crtc->state->event = NULL;
 
 	if (drm_crtc_vblank_get(crtc) == 0) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		mmp->dma_ctrl1 = dma_ctrl1;
 		mmp->event = event;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	} else {
-		writel(dma_ctrl1, mmp->regs + LCD_SPU_DMA_CTRL1);
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		mmp_crtc_write_unlatched(mmp);
 		drm_crtc_send_vblank_event(crtc, event);
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
 }
 
 static const struct drm_crtc_helper_funcs mmp_crtc_helper_funcs = {
+	.atomic_check = mmp_crtc_atomic_check,
 	.atomic_enable = mmp_crtc_atomic_enable,
 	.atomic_disable = mmp_crtc_atomic_disable,
 	.atomic_begin = mmp_crtc_atomic_begin,
@@ -367,5 +463,11 @@ int mmp_crtc_init(struct mmp_drm *mmp)
 		return ret;
 
 	drm_crtc_helper_add(&mmp->crtc, &mmp_crtc_helper_funcs);
+
+	ret = drm_mode_crtc_set_gamma_size(&mmp->crtc, MMP_GAMMA_SIZE);
+	if (ret)
+		return ret;
+
+	drm_crtc_enable_color_mgmt(&mmp->crtc, 0, false, MMP_GAMMA_SIZE);
 	return 0;
 }
