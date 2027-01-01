@@ -26,6 +26,7 @@
 #define PXA988_VCC_MAIN_VL2_UV	1100000
 #define PXA988_VCC_MAIN_MAX_UV	1400000
 
+#define PXA988_DDR_GPU_MIN_KHZ	533000
 #define PXA988_DDR_VPU_MIN_KHZ	533000
 
 /* VPU, GPU, ISP; shared by all islands, serialized by the regmap lock */
@@ -229,7 +230,8 @@ static int pxa988_dsi_nop(struct generic_pm_domain *genpd)
 	}
 
 static struct pxa988_pd domains[NR_DOMAINS] = {
-	DOMAIN(PXA988_POWER_DOMAIN_GPU, "gpu", 0xcc, 11, 0, PXA988_VCC_MAIN_VL2_UV, 0),
+	DOMAIN(PXA988_POWER_DOMAIN_GPU, "gpu", 0xcc, 11, 0, PXA988_VCC_MAIN_VL2_UV,
+	       PXA988_DDR_GPU_MIN_KHZ),
 	DOMAIN(PXA988_POWER_DOMAIN_VPU, "vpu", 0xa4, 19, 2, PXA988_VCC_MAIN_VL2_UV,
 	       PXA988_DDR_VPU_MIN_KHZ),
 	DOMAIN(PXA988_POWER_DOMAIN_ISP, "isp", 0x38, 15, 4, 0, 0),
